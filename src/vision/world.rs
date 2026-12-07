@@ -1,63 +1,64 @@
-//! Shared world mirror holding loaded chunk columns for vision DDA and delta updates.
+//! Zero-copy shared world mirror mapping `(dim_id, cx, sy, cz)` to persistent SHM slot IDs.
+//!
+//! No voxel data is copied or heap-allocated per section: each `ChunkColumn`
+//! stores only lightweight `SectionSlot` handles pointing directly into
+//! `ShmArena`'s contiguous SoA planes.
 
 use std::collections::HashMap;
 
-use crate::vision::chunk::{ChunkSection, MASK_PLANE_BYTES, SectionKey};
-use crate::vision::shm::{SectionSnapshot, ShmArena, ShmError, ShmSectionRef};
+use crate::vision::chunk::{SectionKey, SemanticFlags};
+use crate::vision::shm::{SectionMapping, ShmArena, ShmError, ShmSectionRef, ShmSectionView};
 
 /// Default vertical section range matching Minecraft 1.18+ Overworld (`y in [-64, 319]`).
 pub const DEFAULT_MIN_SECTION_Y: i32 = -4;
 pub const DEFAULT_SECTION_COUNT: usize = 24;
 
-/// State of a single 16x16x16 section inside a `ChunkColumn`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SectionState {
-    /// Not yet streamed from `litmus-server`.
+/// Lightweight handle for one 16x16x16 section inside a `ChunkColumn`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SectionSlot {
+    /// Not yet streamed or already unmapped by `litmus-server`.
     Unloaded,
-    /// Confirmed all-air (`FLAG_EMPTY`); zero heap allocation, O(1) DDA skip.
+    /// Confirmed all-air (`FLAG_EMPTY`); no SHM slot consumed, O(1) DDA skip.
     Empty,
-    /// Populated with hot/cold split voxel planes.
-    Populated(ChunkSection),
+    /// Zero-copy handle to a persistent slot in `ShmArena`.
+    Mapped { slot_index: u32, generation: u64 },
 }
 
-impl SectionState {
+impl SectionSlot {
     #[inline(always)]
-    pub const fn is_loaded(&self) -> bool {
+    pub const fn is_loaded(self) -> bool {
         !matches!(self, Self::Unloaded)
     }
 
     #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        match self {
-            Self::Unloaded => false,
-            Self::Empty => true,
-            Self::Populated(sec) => sec.is_empty(),
-        }
+    pub const fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
     }
 
     #[inline(always)]
-    pub const fn as_populated(&self) -> Option<&ChunkSection> {
+    pub const fn slot_index(self) -> Option<u32> {
         match self {
-            Self::Populated(sec) => Some(sec),
+            Self::Mapped { slot_index, .. } => Some(slot_index),
             Self::Unloaded | Self::Empty => None,
         }
     }
 
+    /// Resolves a zero-copy `ShmSectionView` if mapped and still live in `arena`.
     #[inline(always)]
-    pub fn as_populated_mut(&mut self) -> Option<&mut ChunkSection> {
-        match self {
-            Self::Populated(sec) => Some(sec),
-            Self::Unloaded | Self::Empty => None,
-        }
-    }
-
-    #[inline(always)]
-    pub fn masks(&self) -> Option<&[u8; MASK_PLANE_BYTES]> {
-        self.as_populated().map(ChunkSection::masks)
+    pub fn view<'a>(self, arena: &'a ShmArena) -> Option<ShmSectionView<'a>> {
+        let Self::Mapped {
+            slot_index,
+            generation,
+        } = self
+        else {
+            return None;
+        };
+        let view = arena.section_view(slot_index)?;
+        view.is_live(generation).then_some(view)
     }
 }
 
-/// Vertical column of 16x16x16 sections for a single `(dim_id, chunk_x, chunk_z)`.
+/// Vertical column of `SectionSlot` handles for a single `(dim_id, chunk_x, chunk_z)`.
 ///
 /// Defaults to the standard Overworld span `section_y in [-4, 19]` (24 sections)
 /// for direct O(1) array indexing during DDA, and dynamically expands if a
@@ -65,7 +66,7 @@ impl SectionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkColumn {
     min_section_y: i32,
-    sections: Vec<SectionState>,
+    sections: Vec<SectionSlot>,
 }
 
 impl Default for ChunkColumn {
@@ -78,7 +79,7 @@ impl ChunkColumn {
     pub fn new(min_section_y: i32, section_count: usize) -> Self {
         Self {
             min_section_y,
-            sections: vec![SectionState::Unloaded; section_count],
+            sections: vec![SectionSlot::Unloaded; section_count],
         }
     }
 
@@ -93,28 +94,22 @@ impl ChunkColumn {
     }
 
     #[inline(always)]
-    pub fn sections(&self) -> &[SectionState] {
+    pub fn sections(&self) -> &[SectionSlot] {
         &self.sections
     }
 
     #[inline(always)]
-    pub fn section(&self, section_y: i32) -> &SectionState {
+    pub fn section(&self, section_y: i32) -> SectionSlot {
         let Some(idx) = self.index_of(section_y) else {
-            return &SectionState::Unloaded;
+            return SectionSlot::Unloaded;
         };
-        &self.sections[idx]
+        self.sections[idx]
     }
 
-    #[inline(always)]
-    pub fn section_mut(&mut self, section_y: i32) -> Option<&mut SectionState> {
-        let idx = self.index_of(section_y)?;
-        Some(&mut self.sections[idx])
-    }
-
-    pub fn set_section(&mut self, section_y: i32, state: SectionState) {
+    pub fn set_section(&mut self, section_y: i32, slot: SectionSlot) {
         self.ensure_section_y(section_y);
         let idx = (section_y - self.min_section_y) as usize;
-        self.sections[idx] = state;
+        self.sections[idx] = slot;
     }
 
     #[inline(always)]
@@ -127,20 +122,28 @@ impl ChunkColumn {
     fn ensure_section_y(&mut self, section_y: i32) {
         if section_y < self.min_section_y {
             let prepend = (self.min_section_y - section_y) as usize;
-            let mut new_sections = vec![SectionState::Unloaded; prepend + self.sections.len()];
-            new_sections[prepend..].swap_with_slice(&mut self.sections);
+            let mut new_sections = vec![SectionSlot::Unloaded; prepend + self.sections.len()];
+            new_sections[prepend..].copy_from_slice(&self.sections);
             self.sections = new_sections;
             self.min_section_y = section_y;
         } else {
             let idx = (section_y - self.min_section_y) as usize;
             if idx >= self.sections.len() {
-                self.sections.resize(idx + 1, SectionState::Unloaded);
+                self.sections.resize(idx + 1, SectionSlot::Unloaded);
             }
         }
     }
 }
 
-/// A single entry that failed to load during `WorldMirror::ingest_shm_batch`.
+/// Outcome of ingesting a single `ShmSectionRef`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Mapped,
+    Empty,
+    Unmapped,
+}
+
+/// A single entry that failed validation during `WorldMirror::ingest_shm_batch`.
 #[derive(Debug)]
 pub struct IngestFailure {
     pub entry: ShmSectionRef,
@@ -150,14 +153,15 @@ pub struct IngestFailure {
 /// Summary returned by `WorldMirror::ingest_shm_batch`.
 #[derive(Debug, Default)]
 pub struct IngestReport {
-    pub loaded_populated: usize,
-    pub loaded_empty: usize,
+    pub mapped: usize,
+    pub empty: usize,
+    pub unmapped: usize,
     pub failures: Vec<IngestFailure>,
 }
 
 impl IngestReport {
-    pub fn total_loaded(&self) -> usize {
-        self.loaded_populated + self.loaded_empty
+    pub fn total_applied(&self) -> usize {
+        self.mapped + self.empty + self.unmapped
     }
 
     pub fn has_failures(&self) -> bool {
@@ -165,7 +169,7 @@ impl IngestReport {
     }
 }
 
-/// Shared multi-bot world mirror populated from `ShmArena` and updated by block deltas.
+/// Zero-copy world index mapping chunk coordinates to persistent `ShmArena` slots.
 #[derive(Debug, Default)]
 pub struct WorldMirror {
     columns: HashMap<(u32, i32, i32), ChunkColumn>,
@@ -187,43 +191,125 @@ impl WorldMirror {
     }
 
     #[inline(always)]
-    pub fn get_section(&self, key: SectionKey) -> &SectionState {
+    pub fn get_section(&self, key: SectionKey) -> SectionSlot {
         self.columns
             .get(&(key.dim_id, key.chunk_x, key.chunk_z))
-            .map_or(&SectionState::Unloaded, |col| col.section(key.section_y))
+            .map_or(SectionSlot::Unloaded, |col| col.section(key.section_y))
+    }
+
+    /// Resolves a zero-copy `ShmSectionView` directly into `arena` for `key`.
+    #[inline(always)]
+    pub fn section_view<'a>(
+        &self,
+        arena: &'a ShmArena,
+        key: SectionKey,
+    ) -> Option<ShmSectionView<'a>> {
+        self.get_section(key).view(arena)
+    }
+
+    /// Convenience zero-copy world-coordinate semantic mask lookup.
+    #[inline(always)]
+    pub fn block_mask(
+        &self,
+        arena: &ShmArena,
+        dim_id: u32,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+    ) -> Option<SemanticFlags> {
+        let key = SectionKey::new(dim_id, block_x >> 4, block_y >> 4, block_z >> 4);
+        match self.get_section(key) {
+            SectionSlot::Unloaded => None,
+            SectionSlot::Empty => Some(SemanticFlags::NONE),
+            slot @ SectionSlot::Mapped { .. } => {
+                let view = slot.view(arena)?;
+                Some(view.semantic_mask(
+                    (block_x & 15) as usize,
+                    (block_y & 15) as usize,
+                    (block_z & 15) as usize,
+                ))
+            }
+        }
+    }
+
+    /// Convenience zero-copy world-coordinate block state ID lookup.
+    #[inline(always)]
+    pub fn block_state_id(
+        &self,
+        arena: &ShmArena,
+        dim_id: u32,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+    ) -> Option<u16> {
+        let key = SectionKey::new(dim_id, block_x >> 4, block_y >> 4, block_z >> 4);
+        match self.get_section(key) {
+            SectionSlot::Unloaded => None,
+            SectionSlot::Empty => Some(0),
+            slot @ SectionSlot::Mapped { .. } => {
+                let view = slot.view(arena)?;
+                Some(view.state_id(
+                    (block_x & 15) as usize,
+                    (block_y & 15) as usize,
+                    (block_z & 15) as usize,
+                ))
+            }
+        }
     }
 
     pub fn remove_chunk(&mut self, dim_id: u32, chunk_x: i32, chunk_z: i32) -> Option<ChunkColumn> {
         self.columns.remove(&(dim_id, chunk_x, chunk_z))
     }
 
-    /// Loads one `ShmSectionRef` from `arena` and stores it in the mirror.
+    /// Validates and records one `ShmSectionRef` without copying any voxel data.
     ///
-    /// Leaves the mirror untouched if the SHM read fails (e.g. `StaleSlot` or `TornRead`).
+    /// Leaves the mirror untouched if `arena.verify_entry(entry)` fails.
     pub fn ingest_shm_entry(
         &mut self,
         arena: &ShmArena,
         entry: &ShmSectionRef,
-    ) -> Result<bool, ShmError> {
-        let snapshot = arena.load_section(entry)?;
-        let column = self
-            .columns
-            .entry((entry.dim_id, entry.chunk_x, entry.chunk_z))
-            .or_default();
-        match snapshot {
-            SectionSnapshot::Empty => {
-                column.set_section(entry.section_y, SectionState::Empty);
-                Ok(false)
+    ) -> Result<IngestOutcome, ShmError> {
+        match arena.verify_entry(entry)? {
+            SectionMapping::Unmapped => {
+                if let Some(column) = self
+                    .columns
+                    .get_mut(&(entry.dim_id, entry.chunk_x, entry.chunk_z))
+                {
+                    column.set_section(entry.section_y, SectionSlot::Unloaded);
+                }
+                Ok(IngestOutcome::Unmapped)
             }
-            SectionSnapshot::Populated { section, .. } => {
-                column.set_section(entry.section_y, SectionState::Populated(section));
-                Ok(true)
+            SectionMapping::Empty => {
+                let column = self
+                    .columns
+                    .entry((entry.dim_id, entry.chunk_x, entry.chunk_z))
+                    .or_default();
+                column.set_section(entry.section_y, SectionSlot::Empty);
+                Ok(IngestOutcome::Empty)
+            }
+            SectionMapping::Mapped {
+                slot_index,
+                generation,
+                ..
+            } => {
+                let column = self
+                    .columns
+                    .entry((entry.dim_id, entry.chunk_x, entry.chunk_z))
+                    .or_default();
+                column.set_section(
+                    entry.section_y,
+                    SectionSlot::Mapped {
+                        slot_index,
+                        generation,
+                    },
+                );
+                Ok(IngestOutcome::Mapped)
             }
         }
     }
 
     /// Ingests a batch of `ShmSectionRef` entries, continuing past individual
-    /// slot failures and reporting them in `IngestReport::failures`.
+    /// validation failures and reporting them in `IngestReport::failures`.
     pub fn ingest_shm_batch(
         &mut self,
         arena: &ShmArena,
@@ -232,54 +318,12 @@ impl WorldMirror {
         let mut report = IngestReport::default();
         for &entry in entries {
             match self.ingest_shm_entry(arena, &entry) {
-                Ok(true) => report.loaded_populated += 1,
-                Ok(false) => report.loaded_empty += 1,
+                Ok(IngestOutcome::Mapped) => report.mapped += 1,
+                Ok(IngestOutcome::Empty) => report.empty += 1,
+                Ok(IngestOutcome::Unmapped) => report.unmapped += 1,
                 Err(error) => report.failures.push(IngestFailure { entry, error }),
             }
         }
         report
-    }
-
-    /// Applies a single world-coordinate block delta (from `BlockDeltaBatch`).
-    ///
-    /// Returns `true` if the target section was loaded and updated, or `false`
-    /// if the section has not been streamed yet.
-    pub fn apply_block_delta(
-        &mut self,
-        dim_id: u32,
-        block_x: i32,
-        block_y: i32,
-        block_z: i32,
-        state_id: u16,
-        semantic_mask: u8,
-    ) -> bool {
-        let chunk_x = block_x >> 4;
-        let section_y = block_y >> 4;
-        let chunk_z = block_z >> 4;
-        let lx = (block_x & 15) as usize;
-        let ly = (block_y & 15) as usize;
-        let lz = (block_z & 15) as usize;
-
-        let Some(column) = self.columns.get_mut(&(dim_id, chunk_x, chunk_z)) else {
-            return false;
-        };
-        let Some(slot) = column.section_mut(section_y) else {
-            return false;
-        };
-        match slot {
-            SectionState::Unloaded => false,
-            SectionState::Empty => {
-                if state_id != 0 || semantic_mask != 0 {
-                    let mut section = ChunkSection::new_zeroed();
-                    section.apply_block_delta(lx, ly, lz, state_id, semantic_mask);
-                    *slot = SectionState::Populated(section);
-                }
-                true
-            }
-            SectionState::Populated(section) => {
-                section.apply_block_delta(lx, ly, lz, state_id, semantic_mask);
-                true
-            }
-        }
     }
 }
