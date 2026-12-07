@@ -1,9 +1,9 @@
-//! Zero-copy read-only shared-memory reader for `litmus-server`'s `LITMUSS2` SoA slab.
+//! Zero-copy read-only shared-memory reader for `litmus-server`'s `LITMUSS1` SoA slab.
 //!
-//! Binary layout (`LITMUSS2`, version 2, all little-endian, page-aligned planes):
+//! Binary layout (`LITMUSS1`, version 1, all little-endian, page-aligned planes):
 //! - `[0 .. 4096)`: `ArenaHeader`
-//!   - `+0`:  `magic` (`u64` = `0x325353554D54494C`, `"LITMUSS2"`)
-//!   - `+8`:  `version` (`u32` = `2`)
+//!   - `+0`:  `magic` (`u64` = `0x315353554D54494C`, `"LITMUSS1"`)
+//!   - `+8`:  `version` (`u32` = `1`)
 //!   - `+12`: `slot_count` (`u32`, positive power of two)
 //!   - `+16`: `slot_stride` (`u32` = `16384`)
 //!   - `+20`: `meta_stride` (`u32` = `64`)
@@ -44,8 +44,8 @@ use crate::vision::chunk::{
     SectionKey, SemanticFlags, local_index, unpack_nibble,
 };
 
-pub const SHM_MAGIC: u64 = 0x3253_5355_4D54_494C; // "LITMUSS2" little-endian
-pub const SHM_VERSION: u32 = 2;
+pub const SHM_MAGIC: u64 = 0x3153_5355_4D54_494C; // "LITMUSS1" little-endian
+pub const SHM_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 4096;
 pub const META_STRIDE: usize = 64;
 pub const SLOT_STRIDE: usize = 16_384;
@@ -411,7 +411,7 @@ impl<'a> ShmSectionView<'a> {
     }
 }
 
-/// Read-only memory-mapped view of `litmus-server`'s `LITMUSS2` SoA section slab.
+/// Read-only memory-mapped view of `litmus-server`'s `LITMUSS1` SoA section slab.
 pub struct ShmArena {
     mmap: Mmap,
     slot_count: u32,
@@ -438,7 +438,7 @@ impl fmt::Debug for ShmArena {
 }
 
 impl ShmArena {
-    /// Opens and validates an existing `LITMUSS2` shared-memory SoA slab read-only.
+    /// Opens and validates an existing `LITMUSS1` shared-memory SoA slab read-only.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ShmError> {
         let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())

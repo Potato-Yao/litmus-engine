@@ -27,7 +27,7 @@ impl TempFile {
             .expect("system clock after epoch")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "litmus_shm_v2_test_{label}_{}_{}_{}.shm",
+            "litmus_shm_test_{label}_{}_{}_{}.shm",
             std::process::id(),
             nanos,
             id
@@ -46,7 +46,7 @@ impl Drop for TempFile {
     }
 }
 
-/// Synthetic `LITMUSS2` SoA slab writer mirroring `ShmSectionRing.java` byte-for-byte.
+/// Synthetic `LITMUSS1` SoA slab writer mirroring `ShmSectionRing.java` byte-for-byte.
 struct TestSoaSlab {
     _file: TempFile,
     mmap: MmapMut,
@@ -385,14 +385,14 @@ fn rejects_malformed_headers_and_truncated_files() {
 
     let bad_ver = TempFile::new("bad_ver");
     header[0..8].copy_from_slice(&SHM_MAGIC.to_le_bytes());
-    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[8..12].copy_from_slice(&99u32.to_le_bytes());
     File::create(bad_ver.path())
         .unwrap()
         .write_all(&header)
         .unwrap();
     assert!(matches!(
         ShmArena::open(bad_ver.path()),
-        Err(ShmError::UnsupportedVersion { actual: 1 })
+        Err(ShmError::UnsupportedVersion { actual: 99 })
     ));
 
     let bad_slots = TempFile::new("bad_slots");
