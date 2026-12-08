@@ -666,6 +666,25 @@ impl ShmArena {
         }
     }
 
+    /// Reads `SlotMeta` for `slot_index` if it is currently live (even `gen > 0` and not unmapped).
+    ///
+    /// Useful for standalone inspection tools that attach directly to an active SHM file
+    /// without receiving prior `ShmSectionBatch` frames over UDS.
+    pub fn read_live_slot_meta(&self, slot_index: u32) -> Option<SlotMeta> {
+        let meta_off = self.slot_meta_offset(slot_index)?;
+        // SAFETY: `meta_off` is 8-byte aligned and bounds-checked.
+        let gen_before = unsafe { load_u64_le_raw(&self.mmap, meta_off, Ordering::Acquire) };
+        if gen_before == 0 || (gen_before & 1) != 0 {
+            return None;
+        }
+        let meta = unsafe { self.read_slot_meta_relaxed(meta_off, gen_before) };
+        if meta.is_unmapped() {
+            return None;
+        }
+        let gen_after = unsafe { load_u64_le_raw(&self.mmap, meta_off, Ordering::Acquire) };
+        (gen_after == gen_before).then_some(meta)
+    }
+
     /// Validates an incoming IPC `ShmSectionRef` without copying any voxel data.
     pub fn verify_entry(&self, entry: &ShmSectionRef) -> Result<SectionMapping, ShmError> {
         if entry.is_unmapped_flag() {

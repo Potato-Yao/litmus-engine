@@ -308,6 +308,32 @@ impl WorldMirror {
         }
     }
 
+    /// Rebuilds/updates the mirror by scanning all live `SlotMeta` entries directly in `arena`.
+    ///
+    /// Returns the number of live slots indexed. Useful for standalone preview/debug tools
+    /// attaching to a running `litmus-server` SHM file without a UDS session.
+    pub fn sync_from_arena(&mut self, arena: &ShmArena) -> usize {
+        self.columns.clear();
+        let mut count = 0usize;
+        for slot_index in 0..arena.slot_count() {
+            if let Some(meta) = arena.read_live_slot_meta(slot_index) {
+                let column = self
+                    .columns
+                    .entry((meta.dim_id, meta.chunk_x, meta.chunk_z))
+                    .or_default();
+                column.set_section(
+                    meta.section_y,
+                    SectionSlot::Mapped {
+                        slot_index,
+                        generation: meta.generation,
+                    },
+                );
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Ingests a batch of `ShmSectionRef` entries, continuing past individual
     /// validation failures and reporting them in `IngestReport::failures`.
     pub fn ingest_shm_batch(
