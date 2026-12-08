@@ -1,10 +1,20 @@
 //! Visual preview tool for `litmus-engine`'s 120×60 3D DDA retina output.
 //!
 //! Examples:
-//!   cargo run --example vision_preview -- --demo
-//!   cargo run --example vision_preview -- --demo --ppm /tmp/demo.ppm
-//!   cargo run --example vision_preview -- --shm /dev/shm/litmus-12345.shm --pos 0.5 70.6 0.5 --yaw 0 --pitch 10
-//!   cargo run --example vision_preview -- --shm /dev/shm/litmus-12345.shm --pos 0.5 70.6 0.5 --watch 100
+//!   # Built-in 3D demo scene
+//!   cargo run --release --example vision_preview -- --demo
+//!
+//!   # Watch a live bot's first-person view via litmus-server UDS + SHM
+//!   LITMUS_AUTH_TOKEN=secret cargo run --release --example vision_preview -- \
+//!     --socket /path/to/litmus.sock --bot Steve
+//!
+//!   # Dump one frame from a live bot to PPM
+//!   cargo run --release --example vision_preview -- \
+//!     --socket /path/to/litmus.sock --token secret --bot 1 --once --ppm /tmp/bot1.ppm
+//!
+//!   # Or attach directly to a raw SHM file at a manual camera pose
+//!   cargo run --release --example vision_preview -- \
+//!     --shm /dev/shm/litmus-12345.shm --pos 0.5 70.6 0.5 --yaw 0 --pitch 10 --watch 50
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -16,14 +26,23 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use memmap2::MmapMut;
+use prost::Message;
 
+use litmus_engine::ipc::proto::v1;
+use litmus_engine::ipc::{LitmusClient, MessageType, bot_eye_height};
 use litmus_engine::vision::{
     BlockFace, HEADER_SIZE, HitGrid, LIGHT_PLANE_BYTES, LocalChunkGrid, MASK_PLANE_BYTES,
     META_STRIDE, RayHit, RetinaTable, SHM_MAGIC, SHM_VERSION, SLOT_STRIDE, STATE_ID_PLANE_BYTES,
-    SectionKey, SemanticFlags, ShmArena, WorldMirror, WorldRayBuffer, local_index, scan_retina,
+    SectionKey, SemanticFlags, ShmArena, ShmArenaDescriptor, ShmSectionRef, WorldMirror,
+    WorldRayBuffer, local_index, scan_retina,
 };
 
 struct CliArgs {
+    socket_path: Option<PathBuf>,
+    token: Option<String>,
+    bot: Option<String>,
+    radius: u32,
+    once: bool,
     shm_path: Option<PathBuf>,
     dim_id: u32,
     pos: [f32; 3],
@@ -39,6 +58,11 @@ struct CliArgs {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
+            socket_path: None,
+            token: None,
+            bot: None,
+            radius: 4,
+            once: false,
             shm_path: None,
             dim_id: 0,
             pos: [0.5, 66.2, 0.5],
@@ -58,7 +82,27 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--demo" => cfg.shm_path = None,
+            "--demo" => {
+                cfg.socket_path = None;
+                cfg.shm_path = None;
+            }
+            "--socket" => {
+                let p = args.next().ok_or("--socket requires a Unix socket path")?;
+                cfg.socket_path = Some(PathBuf::from(p));
+            }
+            "--token" => {
+                let t = args.next().ok_or("--token requires an auth token")?;
+                cfg.token = Some(t);
+            }
+            "--bot" => {
+                let b = args.next().ok_or("--bot requires a bot name or numeric id")?;
+                cfg.bot = Some(b);
+            }
+            "--radius" => {
+                let v = args.next().ok_or("--radius requires an integer")?;
+                cfg.radius = v.parse().map_err(|_| format!("invalid --radius: {v}"))?;
+            }
+            "--once" => cfg.once = true,
             "--shm" => {
                 let p = args.next().ok_or("--shm requires a file path")?;
                 cfg.shm_path = Some(PathBuf::from(p));
@@ -125,20 +169,29 @@ fn parse_args() -> Result<CliArgs, String> {
 
 fn print_usage() {
     println!(
-        "Usage: cargo run --example vision_preview -- [OPTIONS]\n\
+        "Usage: cargo run --release --example vision_preview -- [OPTIONS]\n\
          \n\
-         Options:\n\
+         Live bot view (UDS + SHM):\n\
+           --socket <path>        Connect to litmus-server Unix domain socket\n\
+           --token <token>        Auth token (defaults to LITMUS_AUTH_TOKEN env var)\n\
+           --bot <name|id>        Bot name (case-insensitive) or numeric bot_id\n\
+           --radius <chunks>      Observation chunk radius (default: 4)\n\
+           --once                 Render one live bot frame and exit\n\
+         \n\
+         Offline / raw SHM modes:\n\
            --demo                 Render built-in 3D demo scene (default)\n\
-           --shm <path>           Attach read-only to a live litmus-server SHM file\n\
-           --dim <id>             Dimension ID (default: 0)\n\
-           --pos <x> <y> <z>      Camera eye position (default: 0.5 66.2 0.5)\n\
-           --yaw <deg>            Minecraft yaw in degrees (default: 0.0, +Z South)\n\
-           --pitch <deg>          Minecraft pitch in degrees (default: 10.0)\n\
+           --shm <path>           Attach read-only to a raw SHM file without UDS\n\
+           --dim <id>             Dimension ID for --shm mode (default: 0)\n\
+           --pos <x> <y> <z>      Manual camera eye position (default: 0.5 66.2 0.5)\n\
+           --yaw <deg>            Manual Minecraft yaw in degrees (default: 0.0)\n\
+           --pitch <deg>          Manual Minecraft pitch in degrees (default: 10.0)\n\
+           --watch <ms>           Refresh continuously in --shm/--demo mode\n\
+         \n\
+         Output options:\n\
            --max-dist <f32>       Max ray distance in blocks (default: 64.0)\n\
            --ppm <path>           Write RGB PPM image file (upscaled by --scale)\n\
            --scale <n>            PPM upscale factor (default: 4 -> 480x240)\n\
-           --ascii                Render plain ASCII instead of ANSI Truecolor\n\
-           --watch <ms>           Refresh continuously in terminal every <ms>"
+           --ascii                Render plain ASCII instead of ANSI Truecolor"
     );
 }
 
@@ -157,7 +210,6 @@ fn pixel_rgb(hit: &RayHit, max_dist: f32) -> [u8; 3] {
     } else if hit.mask.is_climbable() {
         [95.0, 185.0, 85.0]
     } else {
-        // Subtle per-block checker variation so voxel grid edges are clearly visible
         let checker = ((hit.block_x + hit.block_y + hit.block_z) & 1) as f32;
         let tint = 1.0 - checker * 0.08;
         [155.0 * tint, 168.0 * tint, 172.0 * tint]
@@ -239,6 +291,186 @@ fn write_ppm(path: &Path, grid: &HitGrid, max_dist: f32, scale: usize) -> io::Re
         }
     }
     f.flush()
+}
+
+fn resolve_target_bot(
+    bots: &[v1::BotSummary],
+    selector: Option<&str>,
+) -> Result<v1::BotSummary, String> {
+    if bots.is_empty() {
+        return Err("no bots are currently spawned on litmus-server".to_string());
+    }
+    if let Some(sel) = selector {
+        if let Ok(id) = sel.parse::<u32>()
+            && let Some(bot) = bots.iter().find(|b| b.bot_id == id)
+        {
+            return Ok(bot.clone());
+        }
+        if let Some(bot) = bots.iter().find(|b| b.name.eq_ignore_ascii_case(sel)) {
+            return Ok(bot.clone());
+        }
+        let available: Vec<String> = bots
+            .iter()
+            .map(|b| format!("{} (#{}, {})", b.name, b.bot_id, b.dimension))
+            .collect();
+        return Err(format!(
+            "bot '{sel}' not found; active bots: {}",
+            available.join(", ")
+        ));
+    }
+    if bots.len() == 1 {
+        return Ok(bots[0].clone());
+    }
+    let available: Vec<String> = bots
+        .iter()
+        .map(|b| format!("{} (#{}, {})", b.name, b.bot_id, b.dimension))
+        .collect();
+    Err(format!(
+        "multiple bots active; pass --bot <name|id>. Active bots: {}",
+        available.join(", ")
+    ))
+}
+
+fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let token = cfg
+        .token
+        .clone()
+        .or_else(|| env::var("LITMUS_AUTH_TOKEN").ok())
+        .ok_or("missing auth token: pass --token <token> or set LITMUS_AUTH_TOKEN")?;
+
+    let (mut client, auth) =
+        LitmusClient::connect_and_auth(socket_path, &token, "litmus-vision-preview", true)?;
+
+    let arena_info = auth
+        .shm_arena
+        .as_ref()
+        .ok_or("litmus-server did not advertise an SHM arena (is SHM enabled on the server?)")?;
+    let descriptor = ShmArenaDescriptor::from(arena_info);
+    let arena = ShmArena::open_verified(&descriptor)?;
+
+    let mut dim_ids: HashMap<String, u32> = HashMap::new();
+    for (idx, dim) in auth.dimensions.iter().enumerate() {
+        dim_ids.insert(dim.clone(), idx as u32);
+    }
+
+    let bots = client.list_bots()?;
+    let target = resolve_target_bot(&bots, cfg.bot.as_deref())?;
+    let resp = client.set_observation_profile(v1::ObservationProfile {
+        bot_id: target.bot_id,
+        tick_stride: 1,
+        chunk_radius: cfg.radius,
+        entity_radius: 0.0,
+        include_light: true,
+        include_inventory: false,
+        include_raycast: false,
+        semantic_mask_only: false,
+    })?;
+    if !resp.applied {
+        return Err(format!("server rejected observation profile for bot #{}", target.bot_id).into());
+    }
+
+    let mut mirror = WorldMirror::new();
+    mirror.sync_from_arena(&arena);
+
+    let table = RetinaTable::default();
+    let mut ray_buf = WorldRayBuffer::with_capacity(table.len());
+    let mut hit_grid = HitGrid::new(table.width(), table.height());
+    let hit_mask = SemanticFlags::from_bits(
+        SemanticFlags::SOLID.bits()
+            | SemanticFlags::LIQUID.bits()
+            | SemanticFlags::HAZARDOUS.bits()
+            | SemanticFlags::INTERACTABLE.bits(),
+    );
+
+    let stdout = io::stdout();
+    loop {
+        let frame = client.next_frame()?;
+        match frame.msg_type {
+            MessageType::ShmSectionBatch => {
+                let batch = v1::ShmSectionBatch::decode(frame.payload.as_slice())?;
+                let refs: Vec<ShmSectionRef> = batch.sections.iter().map(Into::into).collect();
+                mirror.ingest_shm_batch(&arena, &refs);
+            }
+            MessageType::BotTickState => {
+                let state = v1::BotTickState::decode(frame.payload.as_slice())?;
+                if state.bot_id != target.bot_id {
+                    continue;
+                }
+                let next_dim_id = dim_ids.len() as u32;
+                let dim_id = *dim_ids.entry(state.dimension.clone()).or_insert(next_dim_id);
+                let eye_y = state.y as f32 + bot_eye_height(&state.pose, state.is_sneaking);
+                let origin = [state.x as f32, eye_y, state.z as f32];
+
+                let grid = LocalChunkGrid::snapshot(&mirror, &arena, dim_id, origin[0], origin[2]);
+                let t0 = Instant::now();
+                scan_retina(
+                    &grid,
+                    origin,
+                    state.yaw,
+                    state.pitch,
+                    cfg.max_dist,
+                    hit_mask,
+                    &table,
+                    &mut ray_buf,
+                    &mut hit_grid,
+                );
+                let elapsed_us = t0.elapsed().as_micros();
+                let hit_count = hit_grid.as_slice().iter().filter(|h| h.hit).count();
+
+                let mut out = BufWriter::new(stdout.lock());
+                if !cfg.once {
+                    write!(out, "\x1b[H\x1b[2J")?;
+                }
+                writeln!(
+                    out,
+                    "bot={} (#{}) | dim={} tick={} | eye=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | chunks={} hits={}/{} | scan={} µs",
+                    target.name,
+                    target.bot_id,
+                    state.dimension,
+                    state.server_tick,
+                    origin[0],
+                    origin[1],
+                    origin[2],
+                    state.yaw,
+                    state.pitch,
+                    mirror.chunk_count(),
+                    hit_count,
+                    table.len(),
+                    elapsed_us
+                )?;
+                if cfg.ascii {
+                    render_ascii(&hit_grid, cfg.max_dist, &mut out)?;
+                } else {
+                    render_ansi_halfblock(&hit_grid, cfg.max_dist, &mut out)?;
+                }
+                out.flush()?;
+
+                if let Some(ppm_path) = &cfg.ppm_path {
+                    write_ppm(ppm_path, &hit_grid, cfg.max_dist, cfg.scale)?;
+                    eprintln!(
+                        "wrote {} ({}x{})",
+                        ppm_path.display(),
+                        hit_grid.width() * cfg.scale,
+                        hit_grid.height() * cfg.scale
+                    );
+                }
+
+                if cfg.once {
+                    break;
+                }
+            }
+            MessageType::ServerShutdown => {
+                let msg = v1::ServerShutdown::decode(frame.payload.as_slice())
+                    .map(|s| s.reason)
+                    .unwrap_or_else(|_| "server shutdown".to_string());
+                eprintln!("litmus-server shut down: {msg}");
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
 
 struct DemoSlab {
@@ -335,19 +567,16 @@ fn build_demo_slab() -> io::Result<DemoSlab> {
         }
     };
 
-    // Floor at y = 63
     for x in -14..=14 {
         for z in -2..=24 {
             set_block(x, 63, z, 1, SemanticFlags::SOLID.bits());
         }
     }
-    // Water pool on the left
     for x in -7..=-3 {
         for z in 5..=10 {
             set_block(x, 63, z, 2, SemanticFlags::LIQUID.bits());
         }
     }
-    // Lava pit on the right
     for x in 3..=7 {
         for z in 6..=10 {
             set_block(
@@ -359,7 +588,6 @@ fn build_demo_slab() -> io::Result<DemoSlab> {
             );
         }
     }
-    // Stone archway at z = 14
     for y in 64..=69 {
         set_block(-4, y, 14, 4, SemanticFlags::SOLID.bits());
         set_block(4, y, 14, 4, SemanticFlags::SOLID.bits());
@@ -367,14 +595,18 @@ fn build_demo_slab() -> io::Result<DemoSlab> {
     for x in -4..=4 {
         set_block(x, 70, 14, 4, SemanticFlags::SOLID.bits());
     }
-    // Distant back wall at z = 22
     for x in -10..=10 {
         for y in 64..=68 {
             set_block(x, y, 22, 5, SemanticFlags::SOLID.bits());
         }
     }
-    // Interactable chest in the foreground
-    set_block(0, 64, 7, 10, SemanticFlags::SOLID.bits() | SemanticFlags::INTERACTABLE.bits());
+    set_block(
+        0,
+        64,
+        7,
+        10,
+        SemanticFlags::SOLID.bits() | SemanticFlags::INTERACTABLE.bits(),
+    );
 
     Ok(DemoSlab { path, _mmap: mmap })
 }
@@ -388,6 +620,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+
+    if let Some(socket_path) = &cfg.socket_path {
+        return run_live_bot_view(&cfg, socket_path);
+    }
 
     let _demo_guard = if cfg.shm_path.is_none() {
         Some(build_demo_slab()?)
