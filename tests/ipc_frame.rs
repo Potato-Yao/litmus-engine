@@ -1,0 +1,245 @@
+use std::io::Cursor;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use prost::Message;
+
+use litmus_engine::ipc::proto::v1;
+use litmus_engine::ipc::{
+    FLAG_IS_RESPONSE, FLAG_LZ4_COMPRESSED, Frame, FrameError, HEADER_SIZE, LitmusClient,
+    MessageType, PROTOCOL_VERSION, bot_eye_height, read_frame, write_frame,
+};
+use litmus_engine::vision::{ShmArenaDescriptor, ShmSectionRef};
+
+#[test]
+fn frame_codec_matches_12_byte_le_wire_layout_and_validates_errors() {
+    let frame = Frame::request(MessageType::AuthReq, 42, vec![1, 2, 3, 4]);
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &frame).expect("write frame");
+
+    assert_eq!(buf.len(), HEADER_SIZE + 4);
+    assert_eq!(&buf[0..4], &4u32.to_le_bytes());
+    assert_eq!(&buf[4..6], &0x0001u16.to_le_bytes());
+    assert_eq!(buf[6], 0);
+    assert_eq!(buf[7], PROTOCOL_VERSION);
+    assert_eq!(&buf[8..12], &42u32.to_le_bytes());
+    assert_eq!(&buf[12..16], &[1, 2, 3, 4]);
+
+    let decoded = read_frame(&mut Cursor::new(&buf)).expect("read frame");
+    assert_eq!(decoded, frame);
+
+    // Bad version
+    let mut bad_ver = buf.clone();
+    bad_ver[7] = 9;
+    assert!(matches!(
+        read_frame(&mut Cursor::new(&bad_ver)),
+        Err(FrameError::UnsupportedVersion(9))
+    ));
+
+    // Unknown msg type
+    let mut bad_type = buf.clone();
+    bad_type[4..6].copy_from_slice(&0x9999u16.to_le_bytes());
+    assert!(matches!(
+        read_frame(&mut Cursor::new(&bad_type)),
+        Err(FrameError::UnknownMessageType(0x9999))
+    ));
+
+    // LZ4 compressed flag rejected when disabled
+    let mut compressed = buf.clone();
+    compressed[6] = FLAG_LZ4_COMPRESSED;
+    assert!(matches!(
+        read_frame(&mut Cursor::new(&compressed)),
+        Err(FrameError::UnsupportedCompression)
+    ));
+}
+
+#[test]
+fn proto_conversions_and_eye_height_match_minecraft_rules() {
+    let info = v1::ShmArenaInfo {
+        path: "/dev/shm/litmus.shm".to_string(),
+        size_bytes: 269_488_128,
+        meta_offset: 4096,
+        data_offset: 1_052_672,
+        slot_count: 16_384,
+        slot_stride: 16_384,
+    };
+    let desc = ShmArenaDescriptor::from(&info);
+    assert_eq!(desc.path, PathBuf::from("/dev/shm/litmus.shm"));
+    assert_eq!(desc.slot_count, 16_384);
+
+    let entry = v1::ShmSectionEntry {
+        dim_id: 1,
+        chunk_x: -3,
+        section_y: 4,
+        chunk_z: 7,
+        slot_index: 12,
+        data_offset: 1_101_824,
+        data_size: 4096,
+        generation: 2,
+        flags: 2,
+    };
+    let sref = ShmSectionRef::from(&entry);
+    assert_eq!(sref.dim_id, 1);
+    assert_eq!(sref.chunk_x, -3);
+    assert_eq!(sref.slot_index, 12);
+    assert_eq!(sref.generation, 2);
+
+    assert!((bot_eye_height("STANDING", false) - 1.62).abs() < 1e-5);
+    assert!((bot_eye_height("STANDING", true) - 1.27).abs() < 1e-5);
+    assert!((bot_eye_height("CROUCHING", false) - 1.27).abs() < 1e-5);
+    assert!((bot_eye_height("SWIMMING", false) - 0.40).abs() < 1e-5);
+    assert!((bot_eye_height("SLEEPING", false) - 0.20).abs() < 1e-5);
+}
+
+#[test]
+fn uds_client_handshakes_lists_bots_subscribes_and_buffers_pushes() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!(
+        "litmus_ipc_test_{}_{}.sock",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind uds");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+
+        // 1. AUTH_REQ -> AUTH_OK + interleaved PALETTE_SYNC push
+        let req = read_frame(&mut stream).expect("read auth");
+        assert_eq!(req.msg_type, MessageType::AuthReq);
+        let auth_req = v1::AuthRequest::decode(req.payload.as_slice()).expect("decode auth");
+        assert_eq!(auth_req.token, "secret");
+        assert!(auth_req.supports_shm);
+
+        let auth_resp = v1::AuthResponse {
+            server_version: "litmus-server/0.1.0".to_string(),
+            mc_version: "1.19.4".to_string(),
+            tps_target: 20.0,
+            dimensions: vec!["minecraft:overworld".to_string()],
+            palette_hash: 0x1234,
+            shm_arena: None,
+        };
+        write_frame(
+            &mut stream,
+            &Frame::response(MessageType::AuthOk, req.seq_id, auth_resp.encode_to_vec()),
+        )
+        .expect("write auth ok");
+
+        // Push PALETTE_SYNC before BOT_LIST reply to verify pending_pushes buffering
+        let palette = v1::PaletteSync {
+            palette_hash: 0x1234,
+            entries: vec![],
+        };
+        write_frame(
+            &mut stream,
+            &Frame {
+                msg_type: MessageType::PaletteSync,
+                flags: 0,
+                version: PROTOCOL_VERSION,
+                seq_id: 0,
+                payload: palette.encode_to_vec(),
+            },
+        )
+        .expect("write palette push");
+
+        // 2. BOT_LIST -> BotListResponse
+        let list_req = read_frame(&mut stream).expect("read bot list");
+        assert_eq!(list_req.msg_type, MessageType::BotList);
+        let list_resp = v1::BotListResponse {
+            bots: vec![v1::BotSummary {
+                bot_id: 7,
+                name: "Steve".to_string(),
+                uuid: "0000".to_string(),
+                dimension: "minecraft:overworld".to_string(),
+                x: 1.5,
+                y: 64.0,
+                z: -2.5,
+                alive: true,
+            }],
+        };
+        write_frame(
+            &mut stream,
+            &Frame {
+                msg_type: MessageType::BotList,
+                flags: FLAG_IS_RESPONSE,
+                version: PROTOCOL_VERSION,
+                seq_id: list_req.seq_id,
+                payload: list_resp.encode_to_vec(),
+            },
+        )
+        .expect("write bot list");
+
+        // 3. SET_OBS_PROFILE -> applied=true + BOT_TICK_STATE push
+        let obs_req = read_frame(&mut stream).expect("read obs req");
+        assert_eq!(obs_req.msg_type, MessageType::SetObsProfile);
+        let obs_resp = v1::SetObservationProfileResponse {
+            bot_id: 7,
+            applied: true,
+        };
+        write_frame(
+            &mut stream,
+            &Frame::response(
+                MessageType::SetObsProfile,
+                obs_req.seq_id,
+                obs_resp.encode_to_vec(),
+            ),
+        )
+        .expect("write obs resp");
+
+        let tick_state = v1::BotTickState {
+            server_tick: 100,
+            bot_id: 7,
+            dimension: "minecraft:overworld".to_string(),
+            x: 1.5,
+            y: 64.0,
+            z: -2.5,
+            yaw: 90.0,
+            pitch: 15.0,
+            pose: "STANDING".to_string(),
+            ..Default::default()
+        };
+        write_frame(
+            &mut stream,
+            &Frame::request(MessageType::BotTickState, 100, tick_state.encode_to_vec()),
+        )
+        .expect("write tick state");
+    });
+
+    let (mut client, auth) =
+        LitmusClient::connect_and_auth(&sock_path, "secret", "test-client", true)
+            .expect("connect and auth");
+    assert_eq!(auth.mc_version, "1.19.4");
+
+    let bots = client.list_bots().expect("list bots");
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0].bot_id, 7);
+    assert_eq!(bots[0].name, "Steve");
+
+    let obs = client
+        .set_observation_profile(v1::ObservationProfile {
+            bot_id: 7,
+            tick_stride: 1,
+            chunk_radius: 4,
+            ..Default::default()
+        })
+        .expect("set obs profile");
+    assert!(obs.applied);
+
+    // First next_frame drains the buffered PALETTE_SYNC push, second reads BOT_TICK_STATE
+    let f1 = client.next_frame().expect("palette frame");
+    assert_eq!(f1.msg_type, MessageType::PaletteSync);
+    let f2 = client.next_frame().expect("tick frame");
+    assert_eq!(f2.msg_type, MessageType::BotTickState);
+    let state = v1::BotTickState::decode(f2.payload.as_slice()).expect("decode state");
+    assert_eq!(state.bot_id, 7);
+    assert_eq!(state.yaw, 90.0);
+
+    server.join().expect("server thread joined");
+    let _ = std::fs::remove_file(&sock_path);
+}
