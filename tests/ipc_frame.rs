@@ -209,6 +209,15 @@ fn uds_client_handshakes_lists_bots_subscribes_and_buffers_pushes() {
             &Frame::request(MessageType::BotTickState, 100, tick_state.encode_to_vec()),
         )
         .expect("write tick state");
+
+        // 4. Receive fire-and-forget BOT_ACTION_FRAME
+        let act_frame = read_frame(&mut stream).expect("read action frame");
+        assert_eq!(act_frame.msg_type, MessageType::BotActionFrame);
+        let act = v1::BotActionFrame::decode(act_frame.payload.as_slice()).expect("decode action");
+        assert_eq!(act.bot_id, 7);
+        assert!(act.has_movement);
+        assert_eq!(act.forward, 1.0);
+        assert!(act.jump);
     });
 
     let (mut client, auth) =
@@ -239,6 +248,16 @@ fn uds_client_handshakes_lists_bots_subscribes_and_buffers_pushes() {
     let state = v1::BotTickState::decode(f2.payload.as_slice()).expect("decode state");
     assert_eq!(state.bot_id, 7);
     assert_eq!(state.yaw, 90.0);
+
+    client
+        .send_action_frame(&v1::BotActionFrame {
+            bot_id: 7,
+            has_movement: true,
+            forward: 1.0,
+            jump: true,
+            ..Default::default()
+        })
+        .expect("send action frame");
 
     server.join().expect("server thread joined");
     let _ = std::fs::remove_file(&sock_path);

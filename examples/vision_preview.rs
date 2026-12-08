@@ -1,41 +1,49 @@
-//! Visual preview tool for `litmus-engine`'s 120×60 3D DDA retina output.
+//! Interactive first-person terminal simulator for `litmus-engine`'s 120×60 3D DDA vision.
 //!
 //! Examples:
-//!   # Built-in 3D demo scene
+//!   # Control a live bot on litmus-server with WASD, Space, Shift/C, Arrows/IJKL
+//!   LITMUS_AUTH_TOKEN=test-token cargo run --release --example vision_preview -- \
+//!     --socket /path/to/litmus.sock --bot litmus-bot1
+//!
+//!   # Interactive free-cam in the built-in 3D demo scene
 //!   cargo run --release --example vision_preview -- --demo
 //!
-//!   # Watch a live bot's first-person view via litmus-server UDS + SHM
-//!   LITMUS_AUTH_TOKEN=secret cargo run --release --example vision_preview -- \
-//!     --socket /path/to/litmus.sock --bot Steve
-//!
-//!   # Dump one frame from a live bot to PPM
-//!   cargo run --release --example vision_preview -- \
-//!     --socket /path/to/litmus.sock --token secret --bot 1 --once --ppm /tmp/bot1.ppm
-//!
-//!   # Or attach directly to a raw SHM file at a manual camera pose
-//!   cargo run --release --example vision_preview -- \
-//!     --shm /dev/shm/litmus-12345.shm --pos 0.5 70.6 0.5 --yaw 0 --pitch 10 --watch 50
+//!   # Dump a single frame to PPM (non-interactive)
+//!   cargo run --release --example vision_preview -- --demo --once --ppm /tmp/demo.ppm
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    ModifierKeyCode, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    supports_keyboard_enhancement,
+};
 use memmap2::MmapMut;
 use prost::Message;
 
 use litmus_engine::ipc::proto::v1;
-use litmus_engine::ipc::{LitmusClient, MessageType, bot_eye_height};
+use litmus_engine::ipc::{ClientError, FrameError, LitmusClient, MessageType, bot_eye_height};
 use litmus_engine::vision::{
-    BlockFace, HEADER_SIZE, HitGrid, LIGHT_PLANE_BYTES, LocalChunkGrid, MASK_PLANE_BYTES,
-    META_STRIDE, RayHit, RetinaTable, SHM_MAGIC, SHM_VERSION, SLOT_STRIDE, STATE_ID_PLANE_BYTES,
-    SectionKey, SemanticFlags, ShmArena, ShmArenaDescriptor, ShmSectionRef, WorldMirror,
-    WorldRayBuffer, local_index, scan_retina,
+    BlockFace, CameraBasis, HEADER_SIZE, HitGrid, LIGHT_PLANE_BYTES, LocalChunkGrid,
+    MASK_PLANE_BYTES, META_STRIDE, RayHit, RetinaTable, SHM_MAGIC, SHM_VERSION, SLOT_STRIDE,
+    STATE_ID_PLANE_BYTES, SectionKey, SemanticFlags, ShmArena, ShmArenaDescriptor, ShmSectionRef,
+    WorldMirror, WorldRayBuffer, local_index, scan_retina,
 };
+
+const HOLD_DECAY: Duration = Duration::from_millis(220);
+const TURN_YAW_DEG: f32 = 5.0;
+const TURN_PITCH_DEG: f32 = 4.0;
 
 struct CliArgs {
     socket_path: Option<PathBuf>,
@@ -95,7 +103,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 cfg.token = Some(t);
             }
             "--bot" => {
-                let b = args.next().ok_or("--bot requires a bot name or numeric id")?;
+                let b = args
+                    .next()
+                    .ok_or("--bot requires a bot name or numeric id")?;
                 cfg.bot = Some(b);
             }
             "--radius" => {
@@ -171,21 +181,31 @@ fn print_usage() {
     println!(
         "Usage: cargo run --release --example vision_preview -- [OPTIONS]\n\
          \n\
-         Live bot view (UDS + SHM):\n\
+         Interactive controls:\n\
+           W/A/S/D           Move forward / left / back / right\n\
+           Space             Jump (live bot) / fly up (offline demo)\n\
+           Shift / C         Sneak (Shift+WASD, bare Shift on Kitty terminals, or C toggle)\n\
+           R                 Toggle sprint\n\
+           Arrows / I J K L  Look up / left / down / right\n\
+           F / E             Attack / Use once (live bot)\n\
+           1-9               Select hotbar slot (live bot)\n\
+           Q / Esc / Ctrl-C  Stop bot and quit\n\
+         \n\
+         Live bot simulator (UDS + SHM):\n\
            --socket <path>        Connect to litmus-server Unix domain socket\n\
            --token <token>        Auth token (defaults to LITMUS_AUTH_TOKEN env var)\n\
            --bot <name|id>        Bot name (case-insensitive) or numeric bot_id\n\
            --radius <chunks>      Observation chunk radius (default: 4)\n\
-           --once                 Render one live bot frame and exit\n\
+           --once                 Render one frame and exit (non-interactive)\n\
          \n\
-         Offline / raw SHM modes:\n\
-           --demo                 Render built-in 3D demo scene (default)\n\
+         Offline / raw SHM free-cam:\n\
+           --demo                 Built-in 3D demo scene (default)\n\
            --shm <path>           Attach read-only to a raw SHM file without UDS\n\
            --dim <id>             Dimension ID for --shm mode (default: 0)\n\
-           --pos <x> <y> <z>      Manual camera eye position (default: 0.5 66.2 0.5)\n\
-           --yaw <deg>            Manual Minecraft yaw in degrees (default: 0.0)\n\
-           --pitch <deg>          Manual Minecraft pitch in degrees (default: 10.0)\n\
-           --watch <ms>           Refresh continuously in --shm/--demo mode\n\
+           --pos <x> <y> <z>      Initial camera eye position (default: 0.5 66.2 0.5)\n\
+           --yaw <deg>            Initial Minecraft yaw in degrees (default: 0.0)\n\
+           --pitch <deg>          Initial Minecraft pitch in degrees (default: 10.0)\n\
+           --watch <ms>           Frame interval in ms for offline mode (default: 50)\n\
          \n\
          Output options:\n\
            --max-dist <f32>       Max ray distance in blocks (default: 64.0)\n\
@@ -193,6 +213,246 @@ fn print_usage() {
            --scale <n>            PPM upscale factor (default: 4 -> 480x240)\n\
            --ascii                Render plain ASCII instead of ANSI Truecolor"
     );
+}
+
+/// RAII guard for crossterm raw mode, alternate screen, cursor hide, and Kitty key events.
+struct TerminalGuard {
+    enhanced_keys: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, Hide, Clear(ClearType::All))?;
+        let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
+        if enhanced_keys {
+            let _ = execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                )
+            );
+        }
+        Ok(Self { enhanced_keys })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        if self.enhanced_keys {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+#[derive(Default)]
+struct HoldKey {
+    down: bool,
+    expires_at: Option<Instant>,
+}
+
+impl HoldKey {
+    fn on_press(&mut self, now: Instant, use_decay: bool) {
+        self.down = true;
+        self.expires_at = use_decay.then_some(now + HOLD_DECAY);
+    }
+
+    fn on_release(&mut self) {
+        self.down = false;
+        self.expires_at = None;
+    }
+
+    fn is_active(&mut self, now: Instant) -> bool {
+        if self.down
+            && let Some(exp) = self.expires_at
+            && now >= exp
+        {
+            self.down = false;
+            self.expires_at = None;
+        }
+        self.down
+    }
+}
+
+#[derive(Default)]
+struct SimInput {
+    use_decay: bool,
+    quit: bool,
+    w: HoldKey,
+    s: HoldKey,
+    a: HoldKey,
+    d: HoldKey,
+    jump: HoldKey,
+    shift: HoldKey,
+    sneak_toggle: bool,
+    sprint_toggle: bool,
+    pending_dyaw: f32,
+    pending_dpitch: f32,
+    pending_attack: bool,
+    pending_use: bool,
+    pending_slot: Option<u32>,
+}
+
+impl SimInput {
+    fn new(enhanced_keys: bool) -> Self {
+        Self {
+            use_decay: !enhanced_keys,
+            ..Default::default()
+        }
+    }
+
+    fn poll_events(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        while event::poll(Duration::from_millis(0))? {
+            if let Event::Key(key) = event::read()? {
+                self.handle_key(key, now);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, now: Instant) {
+        let is_release = key.kind == KeyEventKind::Release;
+
+        if !is_release
+            && ((key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+                || matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q')))
+        {
+            self.quit = true;
+            return;
+        }
+
+        // Shift modifier held along with a movement key (fallback for terminals without bare-Shift events)
+        if !is_release && key.modifiers.contains(KeyModifiers::SHIFT) {
+            self.shift.on_press(now, true);
+        }
+
+        match key.code {
+            KeyCode::Char('w' | 'W') => {
+                if is_release {
+                    self.w.on_release();
+                } else {
+                    self.w.on_press(now, self.use_decay);
+                }
+            }
+            KeyCode::Char('s' | 'S') => {
+                if is_release {
+                    self.s.on_release();
+                } else {
+                    self.s.on_press(now, self.use_decay);
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                if is_release {
+                    self.a.on_release();
+                } else {
+                    self.a.on_press(now, self.use_decay);
+                }
+            }
+            KeyCode::Char('d' | 'D') => {
+                if is_release {
+                    self.d.on_release();
+                } else {
+                    self.d.on_press(now, self.use_decay);
+                }
+            }
+            KeyCode::Char(' ') => {
+                if is_release {
+                    self.jump.on_release();
+                } else {
+                    self.jump.on_press(now, self.use_decay);
+                }
+            }
+            KeyCode::Modifier(ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift) => {
+                if is_release {
+                    self.shift.on_release();
+                } else {
+                    self.shift.on_press(now, false);
+                }
+            }
+            KeyCode::Char('c' | 'C') if !is_release && key.kind == KeyEventKind::Press => {
+                self.sneak_toggle = !self.sneak_toggle;
+            }
+            KeyCode::Char('r' | 'R') if !is_release && key.kind == KeyEventKind::Press => {
+                self.sprint_toggle = !self.sprint_toggle;
+            }
+            KeyCode::Left | KeyCode::Char('j' | 'J') if !is_release => {
+                self.pending_dyaw -= TURN_YAW_DEG;
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') if !is_release => {
+                self.pending_dyaw += TURN_YAW_DEG;
+            }
+            KeyCode::Up | KeyCode::Char('i' | 'I') if !is_release => {
+                self.pending_dpitch -= TURN_PITCH_DEG;
+            }
+            KeyCode::Down | KeyCode::Char('k' | 'K') if !is_release => {
+                self.pending_dpitch += TURN_PITCH_DEG;
+            }
+            KeyCode::Char('f' | 'F') if !is_release => {
+                self.pending_attack = true;
+            }
+            KeyCode::Char('e' | 'E') if !is_release => {
+                self.pending_use = true;
+            }
+            KeyCode::Char(c @ '1'..='9') if !is_release => {
+                self.pending_slot = Some((c as u32) - ('1' as u32));
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot_axes(&mut self) -> (f32, f32, bool, bool, bool) {
+        let now = Instant::now();
+        let fwd = (self.w.is_active(now) as i32 - self.s.is_active(now) as i32) as f32;
+        // Carpet/MC convention: +1 = strafe left (A), -1 = strafe right (D)
+        let strafe = (self.a.is_active(now) as i32 - self.d.is_active(now) as i32) as f32;
+        let jump = self.jump.is_active(now);
+        let sneak = self.sneak_toggle || self.shift.is_active(now);
+        let sprint = self.sprint_toggle && !sneak;
+        (fwd, strafe, jump, sneak, sprint)
+    }
+
+    fn take_look_delta(&mut self) -> (f32, f32) {
+        let d = (self.pending_dyaw, self.pending_dpitch);
+        self.pending_dyaw = 0.0;
+        self.pending_dpitch = 0.0;
+        d
+    }
+
+    fn status_badge(&mut self) -> String {
+        let (fwd, strafe, jump, sneak, sprint) = self.snapshot_axes();
+        let mut tags = Vec::new();
+        if fwd > 0.0 {
+            tags.push("W");
+        } else if fwd < 0.0 {
+            tags.push("S");
+        }
+        if strafe > 0.0 {
+            tags.push("A");
+        } else if strafe < 0.0 {
+            tags.push("D");
+        }
+        if jump {
+            tags.push("JUMP");
+        }
+        if sneak {
+            tags.push("SNEAK");
+        }
+        if sprint {
+            tags.push("SPRINT");
+        }
+        if tags.is_empty() {
+            "IDLE".to_string()
+        } else {
+            tags.join("+")
+        }
+    }
 }
 
 fn pixel_rgb(hit: &RayHit, max_dist: f32) -> [u8; 3] {
@@ -230,7 +490,13 @@ fn pixel_rgb(hit: &RayHit, max_dist: f32) -> [u8; 3] {
     [r as u8, g as u8, b as u8]
 }
 
-fn render_ansi_halfblock(grid: &HitGrid, max_dist: f32, out: &mut impl Write) -> io::Result<()> {
+fn render_ansi_halfblock(
+    grid: &HitGrid,
+    max_dist: f32,
+    raw_mode: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let eol = if raw_mode { "\r\n" } else { "\n" };
     let w = grid.width();
     let h = grid.height();
     let mut y = 0;
@@ -242,14 +508,20 @@ fn render_ansi_halfblock(grid: &HitGrid, max_dist: f32, out: &mut impl Write) ->
             let [br, bg, bb] = pixel_rgb(&row_bot[x], max_dist);
             write!(out, "\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m▀")?;
         }
-        writeln!(out, "\x1b[0m")?;
+        write!(out, "\x1b[0m{eol}")?;
         y += 2;
     }
     Ok(())
 }
 
-fn render_ascii(grid: &HitGrid, max_dist: f32, out: &mut impl Write) -> io::Result<()> {
+fn render_ascii(
+    grid: &HitGrid,
+    max_dist: f32,
+    raw_mode: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     const RAMP: &[u8] = b"@%#*+=-:. ";
+    let eol = if raw_mode { "\r\n" } else { "\n" };
     let w = grid.width();
     let h = grid.height();
     for y in (0..h).step_by(2) {
@@ -269,7 +541,7 @@ fn render_ascii(grid: &HitGrid, max_dist: f32, out: &mut impl Write) -> io::Resu
             };
             write!(out, "{ch}")?;
         }
-        writeln!(out)?;
+        write!(out, "{eol}")?;
     }
     Ok(())
 }
@@ -331,6 +603,33 @@ fn resolve_target_bot(
     ))
 }
 
+fn is_timeout_err(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Frame(FrameError::Io(io_err))
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+    )
+}
+
+fn send_stop_all(client: &mut LitmusClient, bot_id: u32) {
+    let _ = client.send_action_frame(&v1::BotActionFrame {
+        bot_id,
+        has_movement: true,
+        forward: 0.0,
+        strafe: 0.0,
+        sneak: false,
+        sprint: false,
+        jump: false,
+        discrete_actions: vec![v1::DiscreteAction {
+            action: Some(v1::discrete_action::Action::StopAll(v1::StopAllActions {})),
+        }],
+        ..Default::default()
+    });
+}
+
 fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let token = cfg
         .token
@@ -366,7 +665,22 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
         semantic_mask_only: false,
     })?;
     if !resp.applied {
-        return Err(format!("server rejected observation profile for bot #{}", target.bot_id).into());
+        return Err(format!(
+            "server rejected observation profile for bot #{}",
+            target.bot_id
+        )
+        .into());
+    }
+
+    let interactive = !cfg.once && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let term_guard = if interactive {
+        Some(TerminalGuard::enter()?)
+    } else {
+        None
+    };
+    let mut input = SimInput::new(term_guard.as_ref().is_some_and(|g| g.enhanced_keys));
+    if interactive {
+        client.set_read_timeout(Some(Duration::from_millis(20)))?;
     }
 
     let mut mirror = WorldMirror::new();
@@ -382,9 +696,80 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
             | SemanticFlags::INTERACTABLE.bits(),
     );
 
+    let mut last_sent_axes = (0.0f32, 0.0f32, false, false, false);
+    let mut last_action_send = Instant::now();
     let stdout = io::stdout();
+
     loop {
-        let frame = client.next_frame()?;
+        if interactive {
+            input.poll_events()?;
+            if input.quit {
+                send_stop_all(&mut client, target.bot_id);
+                break;
+            }
+
+            let axes = input.snapshot_axes();
+            let (dyaw, dpitch) = input.take_look_delta();
+            let attack = std::mem::take(&mut input.pending_attack);
+            let use_item = std::mem::take(&mut input.pending_use);
+            let slot = input.pending_slot.take();
+
+            let axes_changed = axes != last_sent_axes;
+            let has_look = dyaw != 0.0 || dpitch != 0.0;
+            let has_discrete = slot.is_some();
+            let heartbeat = axes != (0.0, 0.0, false, false, false)
+                && last_action_send.elapsed() >= Duration::from_millis(45);
+
+            if axes_changed || has_look || attack || use_item || has_discrete || heartbeat {
+                let mut discrete_actions = Vec::new();
+                if let Some(s) = slot {
+                    discrete_actions.push(v1::DiscreteAction {
+                        action: Some(v1::discrete_action::Action::SelectHotbarSlot(
+                            v1::SelectHotbarSlot { slot: s },
+                        )),
+                    });
+                }
+                client.send_action_frame(&v1::BotActionFrame {
+                    bot_id: target.bot_id,
+                    has_movement: axes_changed || heartbeat,
+                    forward: axes.0,
+                    strafe: axes.1,
+                    jump: axes.2,
+                    sneak: axes.3,
+                    sprint: axes.4,
+                    has_look,
+                    yaw: dyaw,
+                    pitch: dpitch,
+                    look_relative: true,
+                    attack_mode: if attack {
+                        v1::HeldActionMode::HeldActionOnce as i32
+                    } else {
+                        v1::HeldActionMode::HeldActionUnchanged as i32
+                    },
+                    use_mode: if use_item {
+                        v1::HeldActionMode::HeldActionOnce as i32
+                    } else {
+                        v1::HeldActionMode::HeldActionUnchanged as i32
+                    },
+                    discrete_actions,
+                    ..Default::default()
+                })?;
+                last_sent_axes = axes;
+                last_action_send = Instant::now();
+            }
+        }
+
+        let frame = match client.next_frame() {
+            Ok(f) => f,
+            Err(err) if is_timeout_err(&err) => continue,
+            Err(err) => {
+                if interactive {
+                    send_stop_all(&mut client, target.bot_id);
+                }
+                return Err(err.into());
+            }
+        };
+
         match frame.msg_type {
             MessageType::ShmSectionBatch => {
                 let batch = v1::ShmSectionBatch::decode(frame.payload.as_slice())?;
@@ -418,12 +803,13 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                 let hit_count = hit_grid.as_slice().iter().filter(|h| h.hit).count();
 
                 let mut out = BufWriter::new(stdout.lock());
-                if !cfg.once {
-                    write!(out, "\x1b[H\x1b[2J")?;
+                let eol = if interactive { "\r\n" } else { "\n" };
+                if interactive {
+                    execute!(out, MoveTo(0, 0))?;
                 }
-                writeln!(
+                write!(
                     out,
-                    "bot={} (#{}) | dim={} tick={} | eye=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | chunks={} hits={}/{} | scan={} µs",
+                    "bot={} (#{}) | dim={} tick={} | eye=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | chunks={} hits={}/{} | scan={} µs\x1b[K{eol}",
                     target.name,
                     target.bot_id,
                     state.dimension,
@@ -438,21 +824,30 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                     table.len(),
                     elapsed_us
                 )?;
+                if interactive {
+                    write!(
+                        out,
+                        "[WASD] Move  [Space] Jump  [Shift/C] Sneak  [R] Sprint  [Arrows/IJKL] Look  [F/E] Atk/Use  [1-9] Slot  [Q] Quit | [{}]\x1b[K{eol}",
+                        input.status_badge()
+                    )?;
+                }
                 if cfg.ascii {
-                    render_ascii(&hit_grid, cfg.max_dist, &mut out)?;
+                    render_ascii(&hit_grid, cfg.max_dist, interactive, &mut out)?;
                 } else {
-                    render_ansi_halfblock(&hit_grid, cfg.max_dist, &mut out)?;
+                    render_ansi_halfblock(&hit_grid, cfg.max_dist, interactive, &mut out)?;
                 }
                 out.flush()?;
 
                 if let Some(ppm_path) = &cfg.ppm_path {
                     write_ppm(ppm_path, &hit_grid, cfg.max_dist, cfg.scale)?;
-                    eprintln!(
-                        "wrote {} ({}x{})",
-                        ppm_path.display(),
-                        hit_grid.width() * cfg.scale,
-                        hit_grid.height() * cfg.scale
-                    );
+                    if !interactive {
+                        eprintln!(
+                            "wrote {} ({}x{})",
+                            ppm_path.display(),
+                            hit_grid.width() * cfg.scale,
+                            hit_grid.height() * cfg.scale
+                        );
+                    }
                 }
 
                 if cfg.once {
@@ -460,6 +855,7 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                 }
             }
             MessageType::ServerShutdown => {
+                drop(term_guard);
                 let msg = v1::ServerShutdown::decode(frame.payload.as_slice())
                     .map(|s| s.reason)
                     .unwrap_or_else(|_| "server shutdown".to_string());
@@ -647,17 +1043,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | SemanticFlags::INTERACTABLE.bits(),
     );
 
+    let interactive = !cfg.once
+        && cfg.ppm_path.is_none()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+    let term_guard = if interactive {
+        Some(TerminalGuard::enter()?)
+    } else {
+        None
+    };
+    let mut input = SimInput::new(term_guard.as_ref().is_some_and(|g| g.enhanced_keys));
+
+    let mut pos = cfg.pos;
+    let mut yaw = cfg.yaw;
+    let mut pitch = cfg.pitch;
+    let frame_dt = Duration::from_millis(cfg.watch_ms.unwrap_or(50));
     let stdout = io::stdout();
+
     loop {
+        if interactive {
+            input.poll_events()?;
+            if input.quit {
+                break;
+            }
+            let (dyaw, dpitch) = input.take_look_delta();
+            yaw = (yaw + dyaw).rem_euclid(360.0);
+            pitch = (pitch + dpitch).clamp(-89.0, 89.0);
+
+            let (fwd, strafe, up, down, sprint) = input.snapshot_axes();
+            let speed = if sprint { 0.45 } else { 0.22 };
+            let basis = CameraBasis::from_mc_degrees(yaw, 0.0);
+            // strafe > 0 is left (-right), strafe < 0 is right (+right)
+            pos[0] += (basis.forward[0] * fwd - basis.right[0] * strafe) * speed;
+            pos[2] += (basis.forward[2] * fwd - basis.right[2] * strafe) * speed;
+            if up {
+                pos[1] += speed;
+            }
+            if down {
+                pos[1] -= speed;
+            }
+        }
+
         let slots = mirror.sync_from_arena(&arena);
-        let grid = LocalChunkGrid::snapshot(&mirror, &arena, cfg.dim_id, cfg.pos[0], cfg.pos[2]);
+        let grid = LocalChunkGrid::snapshot(&mirror, &arena, cfg.dim_id, pos[0], pos[2]);
 
         let t0 = Instant::now();
         scan_retina(
             &grid,
-            cfg.pos,
-            cfg.yaw,
-            cfg.pitch,
+            pos,
+            yaw,
+            pitch,
             cfg.max_dist,
             hit_mask,
             &table,
@@ -665,46 +1100,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut hit_grid,
         );
         let elapsed_us = t0.elapsed().as_micros();
-
         let hit_count = hit_grid.as_slice().iter().filter(|h| h.hit).count();
+
         let mut out = BufWriter::new(stdout.lock());
-        if cfg.watch_ms.is_some() {
-            write!(out, "\x1b[H\x1b[2J")?;
+        let eol = if interactive { "\r\n" } else { "\n" };
+        if interactive {
+            execute!(out, MoveTo(0, 0))?;
         }
-        writeln!(
-            out,
-            "litmus-engine DDA preview | slots={slots} | pos=({:.1}, {:.1}, {:.1}) yaw={:.1}° pitch={:.1}° | hits={}/{} | scan={} µs",
-            cfg.pos[0],
-            cfg.pos[1],
-            cfg.pos[2],
-            cfg.yaw,
-            cfg.pitch,
-            hit_count,
-            table.len(),
-            elapsed_us
+        writeln_eol(
+            &mut out,
+            &format!(
+                "litmus-engine DDA simulator | slots={slots} | pos=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | hits={}/{} | scan={} µs\x1b[K",
+                pos[0], pos[1], pos[2], yaw, pitch, hit_count, table.len(), elapsed_us
+            ),
+            eol,
         )?;
+        if interactive {
+            writeln_eol(
+                &mut out,
+                &format!(
+                    "[WASD] Move  [Space] Up  [Shift/C] Down  [R] Fast  [Arrows/IJKL] Look  [Q] Quit | [{}]\x1b[K",
+                    input.status_badge()
+                ),
+                eol,
+            )?;
+        }
         if cfg.ascii {
-            render_ascii(&hit_grid, cfg.max_dist, &mut out)?;
+            render_ascii(&hit_grid, cfg.max_dist, interactive, &mut out)?;
         } else {
-            render_ansi_halfblock(&hit_grid, cfg.max_dist, &mut out)?;
+            render_ansi_halfblock(&hit_grid, cfg.max_dist, interactive, &mut out)?;
         }
         out.flush()?;
 
         if let Some(ppm_path) = &cfg.ppm_path {
             write_ppm(ppm_path, &hit_grid, cfg.max_dist, cfg.scale)?;
-            eprintln!(
-                "wrote {} ({}x{})",
-                ppm_path.display(),
-                hit_grid.width() * cfg.scale,
-                hit_grid.height() * cfg.scale
-            );
+            if !interactive {
+                eprintln!(
+                    "wrote {} ({}x{})",
+                    ppm_path.display(),
+                    hit_grid.width() * cfg.scale,
+                    hit_grid.height() * cfg.scale
+                );
+            }
         }
 
-        let Some(ms) = cfg.watch_ms else {
+        if !interactive && cfg.watch_ms.is_none() {
             break;
-        };
-        thread::sleep(Duration::from_millis(ms));
+        }
+        std::thread::sleep(frame_dt);
     }
 
     Ok(())
+}
+
+fn writeln_eol(out: &mut impl Write, line: &str, eol: &str) -> io::Result<()> {
+    write!(out, "{line}{eol}")
 }

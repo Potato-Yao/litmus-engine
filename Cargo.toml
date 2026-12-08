@@ -9,3 +9,6 @@ prost = "0.13"
 
 [build-dependencies]
 prost-build = "0.13"
+
+[dev-dependencies]
+crossterm = "0.28"

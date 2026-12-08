@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{self, BufReader, BufWriter};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use prost::Message;
 
@@ -139,6 +140,20 @@ impl LitmusClient {
         Ok(v1::SetObservationProfileResponse::decode(
             resp.payload.as_slice(),
         )?)
+    }
+
+    /// Sends a fire-and-forget `BOT_ACTION_FRAME` control message to `litmus-server`.
+    pub fn send_action_frame(&mut self, action: &v1::BotActionFrame) -> Result<(), ClientError> {
+        let seq_id = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let frame = Frame::request(MessageType::BotActionFrame, seq_id, action.encode_to_vec());
+        write_frame(&mut self.writer, &frame)?;
+        Ok(())
+    }
+
+    /// Configures a read timeout on the underlying UDS socket (useful for responsive interactive loops).
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)
     }
 
     /// Returns the next frame from the server (draining any push frames buffered during RPCs first).
