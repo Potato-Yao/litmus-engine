@@ -35,10 +35,11 @@ use prost::Message;
 use litmus_engine::ipc::proto::v1;
 use litmus_engine::ipc::{ClientError, FrameError, LitmusClient, MessageType, bot_eye_height};
 use litmus_engine::vision::{
-    BlockFace, CameraBasis, HEADER_SIZE, HitGrid, LIGHT_PLANE_BYTES, LocalChunkGrid,
-    MASK_PLANE_BYTES, META_STRIDE, RayHit, RetinaTable, SHM_MAGIC, SHM_VERSION, SLOT_STRIDE,
-    STATE_ID_PLANE_BYTES, SectionKey, SemanticFlags, ShmArena, ShmArenaDescriptor, ShmSectionRef,
-    WorldMirror, WorldRayBuffer, local_index, scan_retina,
+    BlockFace, CameraBasis, EntityCategory, EntityMirror, EntityVisionParams, HEADER_SIZE, HitGrid,
+    LIGHT_PLANE_BYTES, LocalChunkGrid, MASK_PLANE_BYTES, META_STRIDE, RayHit, RetinaTable,
+    SHM_MAGIC, SHM_VERSION, SLOT_STRIDE, STATE_ID_PLANE_BYTES, SectionKey, SemanticFlags, ShmArena,
+    ShmArenaDescriptor, ShmSectionRef, TrackedEntity, VisibleEntity, WorldMirror, WorldRayBuffer,
+    local_index, scan_entities, scan_retina,
 };
 
 const HOLD_DECAY: Duration = Duration::from_millis(220);
@@ -50,6 +51,7 @@ struct CliArgs {
     token: Option<String>,
     bot: Option<String>,
     radius: u32,
+    entity_radius: f32,
     once: bool,
     shm_path: Option<PathBuf>,
     dim_id: u32,
@@ -70,6 +72,7 @@ impl Default for CliArgs {
             token: None,
             bot: None,
             radius: 4,
+            entity_radius: 64.0,
             once: false,
             shm_path: None,
             dim_id: 0,
@@ -111,6 +114,12 @@ fn parse_args() -> Result<CliArgs, String> {
             "--radius" => {
                 let v = args.next().ok_or("--radius requires an integer")?;
                 cfg.radius = v.parse().map_err(|_| format!("invalid --radius: {v}"))?;
+            }
+            "--entity-radius" => {
+                let v = args.next().ok_or("--entity-radius requires float")?;
+                cfg.entity_radius = v
+                    .parse()
+                    .map_err(|_| format!("invalid --entity-radius: {v}"))?;
             }
             "--once" => cfg.once = true,
             "--shm" => {
@@ -196,6 +205,7 @@ fn print_usage() {
            --token <token>        Auth token (defaults to LITMUS_AUTH_TOKEN env var)\n\
            --bot <name|id>        Bot name (case-insensitive) or numeric bot_id\n\
            --radius <chunks>      Observation chunk radius (default: 4)\n\
+           --entity-radius <f32>  Observation entity radius in blocks (default: 64.0)\n\
            --once                 Render one frame and exit (non-interactive)\n\
          \n\
          Offline / raw SHM free-cam:\n\
@@ -490,22 +500,127 @@ fn pixel_rgb(hit: &RayHit, max_dist: f32) -> [u8; 3] {
     [r as u8, g as u8, b as u8]
 }
 
+fn entity_rgb(cat: EntityCategory) -> [f32; 3] {
+    match cat {
+        EntityCategory::Hostile => [235.0, 55.0, 65.0],
+        EntityCategory::Player => [45.0, 225.0, 240.0],
+        EntityCategory::Passive => [80.0, 225.0, 110.0],
+        EntityCategory::Item => [250.0, 220.0, 65.0],
+        EntityCategory::Projectile => [235.0, 95.0, 235.0],
+        EntityCategory::Vehicle => [215.0, 155.0, 85.0],
+        EntityCategory::Other => [195.0, 165.0, 245.0],
+    }
+}
+
+fn entity_ascii(cat: EntityCategory) -> char {
+    match cat {
+        EntityCategory::Hostile => 'H',
+        EntityCategory::Player => 'P',
+        EntityCategory::Passive => 'A',
+        EntityCategory::Item => '*',
+        EntityCategory::Projectile => '^',
+        EntityCategory::Vehicle => 'V',
+        EntityCategory::Other => 'E',
+    }
+}
+
+fn format_entity_hud(entities: &[VisibleEntity]) -> String {
+    if entities.is_empty() {
+        return "entities=0".to_string();
+    }
+    let preview: Vec<String> = entities
+        .iter()
+        .take(4)
+        .map(|e| format!("{} {:.1}m", e.short_name(), e.distance))
+        .collect();
+    if entities.len() > 4 {
+        format!(
+            "entities={} [{}, +{}]",
+            entities.len(),
+            preview.join(", "),
+            entities.len() - 4
+        )
+    } else {
+        format!("entities={} [{}]", entities.len(), preview.join(", "))
+    }
+}
+
+fn compose_frame_rgb(
+    grid: &HitGrid,
+    entities: &[VisibleEntity],
+    max_dist: f32,
+    rgb_buf: &mut Vec<[u8; 3]>,
+) {
+    let w = grid.width();
+    let h = grid.height();
+    let hits = grid.as_slice();
+    rgb_buf.resize(w * h, [0, 0, 0]);
+    for (idx, hit) in hits.iter().enumerate() {
+        rgb_buf[idx] = pixel_rgb(hit, max_dist);
+    }
+
+    let sky = [115.0f32, 170.0, 235.0];
+    // Paint farthest-to-nearest so closer entities win overlaps.
+    for e in entities.iter().rev() {
+        let x0 = ((e.screen_bbox[0] * w as f32).floor() as usize).min(w - 1);
+        let x1 = ((e.screen_bbox[2] * w as f32).ceil() as usize)
+            .saturating_sub(1)
+            .min(w - 1)
+            .max(x0);
+        let y0 = ((e.screen_bbox[1] * h as f32).floor() as usize).min(h - 1);
+        let y1 = ((e.screen_bbox[3] * h as f32).ceil() as usize)
+            .saturating_sub(1)
+            .min(h - 1)
+            .max(y0);
+        let base = entity_rgb(e.category);
+        let fog = (e.distance / max_dist.max(1.0)).clamp(0.0, 1.0).powf(1.6) * 0.55;
+        let front_dist = (e.distance - 0.5 * e.width).max(0.0);
+
+        for py in y0..=y1 {
+            let row_off = py * w;
+            let on_v_edge = py == y0 || py == y1;
+            for px in x0..=x1 {
+                let idx = row_off + px;
+                let terrain_dist = if hits[idx].hit {
+                    hits[idx].dist
+                } else {
+                    f32::INFINITY
+                };
+                if front_dist <= terrain_dist {
+                    let shade = if on_v_edge || px == x0 || px == x1 {
+                        1.0
+                    } else {
+                        0.78
+                    };
+                    let r = (base[0] * shade) * (1.0 - fog) + sky[0] * fog;
+                    let g = (base[1] * shade) * (1.0 - fog) + sky[1] * fog;
+                    let b = (base[2] * shade) * (1.0 - fog) + sky[2] * fog;
+                    rgb_buf[idx] = [r as u8, g as u8, b as u8];
+                }
+            }
+        }
+    }
+}
+
 fn render_ansi_halfblock(
     grid: &HitGrid,
+    entities: &[VisibleEntity],
     max_dist: f32,
     raw_mode: bool,
+    rgb_buf: &mut Vec<[u8; 3]>,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    compose_frame_rgb(grid, entities, max_dist, rgb_buf);
     let eol = if raw_mode { "\r\n" } else { "\n" };
     let w = grid.width();
     let h = grid.height();
     let mut y = 0;
     while y < h {
-        let row_top = grid.row(y);
-        let row_bot = if y + 1 < h { grid.row(y + 1) } else { row_top };
+        let top_off = y * w;
+        let bot_off = if y + 1 < h { (y + 1) * w } else { top_off };
         for x in 0..w {
-            let [tr, tg, tb] = pixel_rgb(&row_top[x], max_dist);
-            let [br, bg, bb] = pixel_rgb(&row_bot[x], max_dist);
+            let [tr, tg, tb] = rgb_buf[top_off + x];
+            let [br, bg, bb] = rgb_buf[bot_off + x];
             write!(out, "\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m▀")?;
         }
         write!(out, "\x1b[0m{eol}")?;
@@ -516,6 +631,7 @@ fn render_ansi_halfblock(
 
 fn render_ascii(
     grid: &HitGrid,
+    entities: &[VisibleEntity],
     max_dist: f32,
     raw_mode: bool,
     out: &mut impl Write,
@@ -526,8 +642,19 @@ fn render_ascii(
     let h = grid.height();
     for y in (0..h).step_by(2) {
         let row = grid.row(y);
-        for hit in &row[..w] {
-            let ch = if !hit.hit {
+        for (x, hit) in row[..w].iter().enumerate() {
+            let terrain_dist = if hit.hit { hit.dist } else { f32::INFINITY };
+            let nx = (x as f32 + 0.5) / w as f32;
+            let ny = (y as f32 + 0.5) / h as f32;
+            let entity_glyph = entities.iter().find_map(|e| {
+                let [x0, y0, x1, y1] = e.screen_bbox;
+                let front_dist = (e.distance - 0.5 * e.width).max(0.0);
+                (nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1 && front_dist <= terrain_dist)
+                    .then(|| entity_ascii(e.category))
+            });
+            let ch = if let Some(glyph) = entity_glyph {
+                glyph
+            } else if !hit.hit {
                 ' '
             } else if hit.mask.is_hazardous() {
                 'L'
@@ -546,18 +673,25 @@ fn render_ascii(
     Ok(())
 }
 
-fn write_ppm(path: &Path, grid: &HitGrid, max_dist: f32, scale: usize) -> io::Result<()> {
+fn write_ppm(
+    path: &Path,
+    grid: &HitGrid,
+    entities: &[VisibleEntity],
+    max_dist: f32,
+    scale: usize,
+) -> io::Result<()> {
+    let mut rgb_buf = Vec::new();
+    compose_frame_rgb(grid, entities, max_dist, &mut rgb_buf);
     let w = grid.width() * scale;
     let h = grid.height() * scale;
     let mut f = BufWriter::new(File::create(path)?);
     writeln!(f, "P6\n{w} {h}\n255")?;
     for y in 0..grid.height() {
-        let row = grid.row(y);
+        let row = &rgb_buf[y * grid.width()..(y + 1) * grid.width()];
         for _ in 0..scale {
-            for hit in row {
-                let rgb = pixel_rgb(hit, max_dist);
+            for rgb in row {
                 for _ in 0..scale {
-                    f.write_all(&rgb)?;
+                    f.write_all(rgb)?;
                 }
             }
         }
@@ -658,7 +792,7 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
         bot_id: target.bot_id,
         tick_stride: 1,
         chunk_radius: cfg.radius,
-        entity_radius: 0.0,
+        entity_radius: cfg.entity_radius,
         include_light: true,
         include_inventory: false,
         include_raycast: false,
@@ -685,6 +819,9 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
 
     let mut mirror = WorldMirror::new();
     mirror.sync_from_arena(&arena);
+    let mut entity_mirror = EntityMirror::new();
+    let mut visible_entities: Vec<VisibleEntity> = Vec::new();
+    let mut rgb_buf: Vec<[u8; 3]> = Vec::new();
 
     let table = RetinaTable::default();
     let mut ray_buf = WorldRayBuffer::with_capacity(table.len());
@@ -776,6 +913,10 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                 let refs: Vec<ShmSectionRef> = batch.sections.iter().map(Into::into).collect();
                 mirror.ingest_shm_batch(&arena, &refs);
             }
+            MessageType::EntitySnapshot => {
+                let batch = v1::EntitySnapshotBatch::decode(frame.payload.as_slice())?;
+                entity_mirror.ingest_batch(&batch);
+            }
             MessageType::BotTickState => {
                 let state = v1::BotTickState::decode(frame.payload.as_slice())?;
                 if state.bot_id != target.bot_id {
@@ -787,6 +928,12 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                 let origin = [state.x as f32, eye_y, state.z as f32];
 
                 let grid = LocalChunkGrid::snapshot(&mirror, &arena, dim_id, origin[0], origin[2]);
+                let basis = CameraBasis::from_mc_degrees(state.yaw, state.pitch);
+                let entity_params = EntityVisionParams {
+                    max_dist: cfg.max_dist,
+                    self_entity_id: (state.entity_id != 0).then_some(state.entity_id),
+                    ..Default::default()
+                };
                 let t0 = Instant::now();
                 scan_retina(
                     &grid,
@@ -799,8 +946,17 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                     &mut ray_buf,
                     &mut hit_grid,
                 );
+                scan_entities(
+                    entity_mirror.entities_in(&state.dimension),
+                    &grid,
+                    origin,
+                    &basis,
+                    &entity_params,
+                    &mut visible_entities,
+                );
                 let elapsed_us = t0.elapsed().as_micros();
                 let hit_count = hit_grid.as_slice().iter().filter(|h| h.hit).count();
+                let entity_hud = format_entity_hud(&visible_entities);
 
                 let mut out = BufWriter::new(stdout.lock());
                 let eol = if interactive { "\r\n" } else { "\n" };
@@ -809,7 +965,7 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                 }
                 write!(
                     out,
-                    "bot={} (#{}) | dim={} tick={} | eye=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | chunks={} hits={}/{} | scan={} µs\x1b[K{eol}",
+                    "bot={} (#{}) | dim={} tick={} | eye=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | chunks={} hits={}/{} | {} | scan={} µs\x1b[K{eol}",
                     target.name,
                     target.bot_id,
                     state.dimension,
@@ -822,6 +978,7 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                     mirror.chunk_count(),
                     hit_count,
                     table.len(),
+                    entity_hud,
                     elapsed_us
                 )?;
                 if interactive {
@@ -832,14 +989,21 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                     )?;
                 }
                 if cfg.ascii {
-                    render_ascii(&hit_grid, cfg.max_dist, interactive, &mut out)?;
+                    render_ascii(&hit_grid, &visible_entities, cfg.max_dist, interactive, &mut out)?;
                 } else {
-                    render_ansi_halfblock(&hit_grid, cfg.max_dist, interactive, &mut out)?;
+                    render_ansi_halfblock(
+                        &hit_grid,
+                        &visible_entities,
+                        cfg.max_dist,
+                        interactive,
+                        &mut rgb_buf,
+                        &mut out,
+                    )?;
                 }
                 out.flush()?;
 
                 if let Some(ppm_path) = &cfg.ppm_path {
-                    write_ppm(ppm_path, &hit_grid, cfg.max_dist, cfg.scale)?;
+                    write_ppm(ppm_path, &hit_grid, &visible_entities, cfg.max_dist, cfg.scale)?;
                     if !interactive {
                         eprintln!(
                             "wrote {} ({}x{})",
@@ -1007,6 +1171,38 @@ fn build_demo_slab() -> io::Result<DemoSlab> {
     Ok(DemoSlab { path, _mmap: mmap })
 }
 
+fn build_demo_entities() -> EntityMirror {
+    let mut mirror = EntityMirror::new();
+    let dim = "demo";
+    let samples = [
+        (1, "minecraft:zombie", [0.5, 64.0, 14.5], 0.6, 1.95),
+        (2, "minecraft:cow", [-4.0, 64.0, 11.5], 0.9, 1.4),
+        (3, "minecraft:item", [1.3, 64.0, 7.5], 0.25, 0.25),
+        // Occluded behind the back wall at z = 22 until you fly over it.
+        (4, "minecraft:skeleton", [0.0, 64.0, 24.0], 0.6, 1.99),
+    ];
+    for (id, ty, pos, width, height) in samples {
+        mirror.upsert(
+            dim,
+            TrackedEntity {
+                entity_id: id,
+                category: EntityCategory::from_entity_type(ty),
+                entity_type: ty.to_string(),
+                pos,
+                vel: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                health: 20.0,
+                width,
+                height,
+                held_item: String::new(),
+                last_seen_tick: 0,
+            },
+        );
+    }
+    mirror
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -1033,6 +1229,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let arena = ShmArena::open(shm_path)?;
     let mut mirror = WorldMirror::new();
+    let demo_entities = if cfg.shm_path.is_none() {
+        build_demo_entities()
+    } else {
+        EntityMirror::new()
+    };
+    let mut visible_entities: Vec<VisibleEntity> = Vec::new();
+    let mut rgb_buf: Vec<[u8; 3]> = Vec::new();
     let table = RetinaTable::default();
     let mut ray_buf = WorldRayBuffer::with_capacity(table.len());
     let mut hit_grid = HitGrid::new(table.width(), table.height());
@@ -1099,8 +1302,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut ray_buf,
             &mut hit_grid,
         );
+        let cam_basis = CameraBasis::from_mc_degrees(yaw, pitch);
+        let entity_params = EntityVisionParams {
+            max_dist: cfg.max_dist,
+            ..Default::default()
+        };
+        scan_entities(
+            demo_entities.entities_in("demo"),
+            &grid,
+            pos,
+            &cam_basis,
+            &entity_params,
+            &mut visible_entities,
+        );
         let elapsed_us = t0.elapsed().as_micros();
         let hit_count = hit_grid.as_slice().iter().filter(|h| h.hit).count();
+        let entity_hud = format_entity_hud(&visible_entities);
 
         let mut out = BufWriter::new(stdout.lock());
         let eol = if interactive { "\r\n" } else { "\n" };
@@ -1110,8 +1327,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln_eol(
             &mut out,
             &format!(
-                "litmus-engine DDA simulator | slots={slots} | pos=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | hits={}/{} | scan={} µs\x1b[K",
-                pos[0], pos[1], pos[2], yaw, pitch, hit_count, table.len(), elapsed_us
+                "litmus-engine DDA simulator | slots={slots} | pos=({:.2}, {:.2}, {:.2}) yaw={:.1}° pitch={:.1}° | hits={}/{} | {} | scan={} µs\x1b[K",
+                pos[0], pos[1], pos[2], yaw, pitch, hit_count, table.len(), entity_hud, elapsed_us
             ),
             eol,
         )?;
@@ -1126,14 +1343,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         if cfg.ascii {
-            render_ascii(&hit_grid, cfg.max_dist, interactive, &mut out)?;
+            render_ascii(&hit_grid, &visible_entities, cfg.max_dist, interactive, &mut out)?;
         } else {
-            render_ansi_halfblock(&hit_grid, cfg.max_dist, interactive, &mut out)?;
+            render_ansi_halfblock(
+                &hit_grid,
+                &visible_entities,
+                cfg.max_dist,
+                interactive,
+                &mut rgb_buf,
+                &mut out,
+            )?;
         }
         out.flush()?;
 
         if let Some(ppm_path) = &cfg.ppm_path {
-            write_ppm(ppm_path, &hit_grid, cfg.max_dist, cfg.scale)?;
+            write_ppm(ppm_path, &hit_grid, &visible_entities, cfg.max_dist, cfg.scale)?;
             if !interactive {
                 eprintln!(
                     "wrote {} ({}x{})",
