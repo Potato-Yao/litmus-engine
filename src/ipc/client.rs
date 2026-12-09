@@ -34,7 +34,51 @@ pub enum ClientError {
     Decode(prost::DecodeError),
     ServerError { code: u32, message: String },
     UnexpectedResponse { expected: MessageType, actual: MessageType },
+    UnexpectedPush(MessageType),
     ServerShutdown(String),
+}
+
+/// Decoded server-pushed frame received via [`LitmusClient::next_push`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerPush {
+    BotTickState(v1::BotTickState),
+    PaletteSync(v1::PaletteSync),
+    ChunkSectionData(v1::ChunkSectionData),
+    BlockDeltaBatch(v1::BlockDeltaBatch),
+    EntitySnapshot(v1::EntitySnapshotBatch),
+    BotEventBatch(v1::BotEventBatch),
+    ShmSectionBatch(v1::ShmSectionBatch),
+    ServerShutdown(v1::ServerShutdown),
+}
+
+impl ServerPush {
+    /// Decodes a raw server-pushed [`Frame`] into a strongly-typed [`ServerPush`].
+    pub fn decode_frame(frame: &Frame) -> Result<Self, ClientError> {
+        let payload = frame.payload.as_slice();
+        match frame.msg_type {
+            MessageType::BotTickState => Ok(Self::BotTickState(v1::BotTickState::decode(payload)?)),
+            MessageType::PaletteSync => Ok(Self::PaletteSync(v1::PaletteSync::decode(payload)?)),
+            MessageType::ChunkSectionData => {
+                Ok(Self::ChunkSectionData(v1::ChunkSectionData::decode(payload)?))
+            }
+            MessageType::BlockDeltaBatch => {
+                Ok(Self::BlockDeltaBatch(v1::BlockDeltaBatch::decode(payload)?))
+            }
+            MessageType::EntitySnapshot => Ok(Self::EntitySnapshot(
+                v1::EntitySnapshotBatch::decode(payload)?,
+            )),
+            MessageType::BotEventBatch => {
+                Ok(Self::BotEventBatch(v1::BotEventBatch::decode(payload)?))
+            }
+            MessageType::ShmSectionBatch => {
+                Ok(Self::ShmSectionBatch(v1::ShmSectionBatch::decode(payload)?))
+            }
+            MessageType::ServerShutdown => {
+                Ok(Self::ServerShutdown(v1::ServerShutdown::decode(payload)?))
+            }
+            other => Err(ClientError::UnexpectedPush(other)),
+        }
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -48,6 +92,9 @@ impl fmt::Display for ClientError {
             }
             Self::UnexpectedResponse { expected, actual } => {
                 write!(f, "unexpected response type: expected {expected:?}, got {actual:?}")
+            }
+            Self::UnexpectedPush(actual) => {
+                write!(f, "unexpected non-push frame type: {actual:?}")
             }
             Self::ServerShutdown(reason) => write!(f, "server shutting down: {reason}"),
         }
@@ -120,6 +167,47 @@ impl LitmusClient {
         Ok((client, auth))
     }
 
+    /// Spawns a new fake-player bot via `BOT_SPAWN`.
+    pub fn spawn_bot(
+        &mut self,
+        req: v1::BotSpawnRequest,
+    ) -> Result<v1::BotSpawnResponse, ClientError> {
+        let resp = self.rpc(MessageType::BotSpawn, MessageType::BotSpawn, &req)?;
+        Ok(v1::BotSpawnResponse::decode(resp.payload.as_slice())?)
+    }
+
+    /// Despawns an existing bot via `BOT_DESPAWN`.
+    pub fn despawn_bot(
+        &mut self,
+        bot_id: u32,
+        reason: impl Into<String>,
+    ) -> Result<v1::BotDespawnResponse, ClientError> {
+        let req = v1::BotDespawnRequest {
+            bot_id,
+            reason: reason.into(),
+        };
+        let resp = self.rpc(MessageType::BotDespawn, MessageType::BotDespawn, &req)?;
+        Ok(v1::BotDespawnResponse::decode(resp.payload.as_slice())?)
+    }
+
+    /// Controls server tick execution (`REALTIME`, `FROZEN`, or `STEP`) via `TICK_CONTROL_REQ`.
+    pub fn control_tick(
+        &mut self,
+        mode: v1::TickMode,
+        step_ticks: u32,
+    ) -> Result<v1::TickControlResponse, ClientError> {
+        let req = v1::TickControlRequest {
+            mode: mode as i32,
+            step_ticks,
+        };
+        let resp = self.rpc(
+            MessageType::TickControlReq,
+            MessageType::TickControlResp,
+            &req,
+        )?;
+        Ok(v1::TickControlResponse::decode(resp.payload.as_slice())?)
+    }
+
     /// Queries all currently spawned bots via `BOT_LIST`.
     pub fn list_bots(&mut self) -> Result<Vec<v1::BotSummary>, ClientError> {
         let req = v1::BotListRequest {};
@@ -162,6 +250,12 @@ impl LitmusClient {
             return Ok(frame);
         }
         Ok(read_frame(&mut self.reader)?)
+    }
+
+    /// Returns the next server-pushed message decoded into a typed [`ServerPush`].
+    pub fn next_push(&mut self) -> Result<ServerPush, ClientError> {
+        let frame = self.next_frame()?;
+        ServerPush::decode_frame(&frame)
     }
 
     fn rpc<M: Message>(

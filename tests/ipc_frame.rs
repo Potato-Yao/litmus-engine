@@ -8,8 +8,9 @@ use prost::Message;
 
 use litmus_engine::ipc::proto::v1;
 use litmus_engine::ipc::{
-    FLAG_IS_RESPONSE, FLAG_LZ4_COMPRESSED, Frame, FrameError, HEADER_SIZE, LitmusClient,
-    MessageType, PROTOCOL_VERSION, bot_eye_height, read_frame, write_frame,
+    ClientError, FLAG_IS_ERROR, FLAG_IS_RESPONSE, FLAG_LZ4_COMPRESSED, Frame, FrameError,
+    HEADER_SIZE, LitmusClient, MessageType, PROTOCOL_VERSION, ServerPush, bot_eye_height,
+    read_frame, write_frame,
 };
 use litmus_engine::vision::{ShmArenaDescriptor, ShmSectionRef};
 
@@ -258,6 +259,275 @@ fn uds_client_handshakes_lists_bots_subscribes_and_buffers_pushes() {
             ..Default::default()
         })
         .expect("send action frame");
+
+    server.join().expect("server thread joined");
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn uds_client_supports_spawn_despawn_tick_control_errors_and_typed_pushes() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!(
+        "litmus_ipc_rpc_test_{}_{}.sock",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind uds");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+
+        // 1. AUTH_REQ -> AUTH_OK
+        let req = read_frame(&mut stream).expect("read auth");
+        assert_eq!(req.msg_type, MessageType::AuthReq);
+        let auth_resp = v1::AuthResponse {
+            server_version: "litmus-server/0.1.0".to_string(),
+            mc_version: "1.19.4".to_string(),
+            tps_target: 20.0,
+            dimensions: vec!["minecraft:overworld".to_string()],
+            palette_hash: 0x5678,
+            shm_arena: None,
+        };
+        write_frame(
+            &mut stream,
+            &Frame::response(MessageType::AuthOk, req.seq_id, auth_resp.encode_to_vec()),
+        )
+        .expect("write auth ok");
+
+        // 2. BOT_SPAWN -> BotSpawnResponse (with interleaved BotEventBatch push)
+        let spawn_req = read_frame(&mut stream).expect("read spawn");
+        assert_eq!(spawn_req.msg_type, MessageType::BotSpawn);
+        let decoded_spawn =
+            v1::BotSpawnRequest::decode(spawn_req.payload.as_slice()).expect("decode spawn");
+        assert_eq!(decoded_spawn.name, "litmus_bot1");
+        assert_eq!(decoded_spawn.gamemode, v1::GameMode::Survival as i32);
+
+        let event_batch = v1::BotEventBatch {
+            server_tick: 12,
+            bot_id: 9,
+            events: vec![v1::BotEvent {
+                r#type: v1::BotEventType::BotEventDamageTaken as i32,
+                source: "zombie".to_string(),
+                amount: 3.5,
+                success: true,
+                ..Default::default()
+            }],
+        };
+        write_frame(
+            &mut stream,
+            &Frame::request(
+                MessageType::BotEventBatch,
+                12,
+                event_batch.encode_to_vec(),
+            ),
+        )
+        .expect("write event push");
+
+        let spawn_resp = v1::BotSpawnResponse {
+            bot_id: 9,
+            name: "litmus_bot1".to_string(),
+            uuid: "uuid-9".to_string(),
+            dimension: "minecraft:overworld".to_string(),
+            x: 10.0,
+            y: 65.0,
+            z: -4.0,
+        };
+        write_frame(
+            &mut stream,
+            &Frame::response(
+                MessageType::BotSpawn,
+                spawn_req.seq_id,
+                spawn_resp.encode_to_vec(),
+            ),
+        )
+        .expect("write spawn resp");
+
+        // 3. TICK_CONTROL_REQ -> TickControlResponse
+        let tick_req = read_frame(&mut stream).expect("read tick control");
+        assert_eq!(tick_req.msg_type, MessageType::TickControlReq);
+        let decoded_tick =
+            v1::TickControlRequest::decode(tick_req.payload.as_slice()).expect("decode tick");
+        assert_eq!(decoded_tick.mode, v1::TickMode::Step as i32);
+        assert_eq!(decoded_tick.step_ticks, 5);
+        let tick_resp = v1::TickControlResponse {
+            frozen: true,
+            remaining_steps: 5,
+            current_tick: 42,
+        };
+        write_frame(
+            &mut stream,
+            &Frame::response(
+                MessageType::TickControlResp,
+                tick_req.seq_id,
+                tick_resp.encode_to_vec(),
+            ),
+        )
+        .expect("write tick resp");
+
+        // 4. BOT_DESPAWN -> BotDespawnResponse
+        let despawn_req = read_frame(&mut stream).expect("read despawn");
+        assert_eq!(despawn_req.msg_type, MessageType::BotDespawn);
+        let decoded_despawn =
+            v1::BotDespawnRequest::decode(despawn_req.payload.as_slice()).expect("decode despawn");
+        assert_eq!(decoded_despawn.bot_id, 9);
+        assert_eq!(decoded_despawn.reason, "test complete");
+        let despawn_resp = v1::BotDespawnResponse {
+            bot_id: 9,
+            removed: true,
+        };
+        write_frame(
+            &mut stream,
+            &Frame::response(
+                MessageType::BotDespawn,
+                despawn_req.seq_id,
+                despawn_resp.encode_to_vec(),
+            ),
+        )
+        .expect("write despawn resp");
+
+        // 5. BOT_DESPAWN (missing) -> ErrorPayload response
+        let err_req = read_frame(&mut stream).expect("read err req");
+        let err_payload = v1::ErrorPayload {
+            code: 404,
+            message: "unknown bot".to_string(),
+        };
+        write_frame(
+            &mut stream,
+            &Frame {
+                msg_type: MessageType::Error,
+                flags: FLAG_IS_RESPONSE | FLAG_IS_ERROR,
+                version: PROTOCOL_VERSION,
+                seq_id: err_req.seq_id,
+                payload: err_payload.encode_to_vec(),
+            },
+        )
+        .expect("write error resp");
+
+        // 6. Push remaining push types + ServerShutdown
+        let delta_batch = v1::BlockDeltaBatch {
+            server_tick: 13,
+            dimension: "minecraft:overworld".to_string(),
+            deltas: vec![v1::BlockDelta {
+                x: 1,
+                y: 64,
+                z: 2,
+                state_id: 1,
+                semantic_mask: 0x01,
+            }],
+        };
+        write_frame(
+            &mut stream,
+            &Frame::request(
+                MessageType::BlockDeltaBatch,
+                13,
+                delta_batch.encode_to_vec(),
+            ),
+        )
+        .expect("write delta push");
+
+        let entity_batch = v1::EntitySnapshotBatch {
+            server_tick: 13,
+            dimension: "minecraft:overworld".to_string(),
+            entities: vec![],
+            removed_entity_ids: vec![77],
+        };
+        write_frame(
+            &mut stream,
+            &Frame::request(
+                MessageType::EntitySnapshot,
+                13,
+                entity_batch.encode_to_vec(),
+            ),
+        )
+        .expect("write entity push");
+
+        let shutdown = v1::ServerShutdown {
+            reason: "maintenance".to_string(),
+        };
+        write_frame(
+            &mut stream,
+            &Frame::request(MessageType::ServerShutdown, 0, shutdown.encode_to_vec()),
+        )
+        .expect("write shutdown");
+    });
+
+    let (mut client, _) =
+        LitmusClient::connect_and_auth(&sock_path, "secret", "test-client", false)
+            .expect("connect and auth");
+
+    let spawned = client
+        .spawn_bot(v1::BotSpawnRequest {
+            name: "litmus_bot1".to_string(),
+            dimension: "minecraft:overworld".to_string(),
+            x: 10.0,
+            y: 65.0,
+            z: -4.0,
+            gamemode: v1::GameMode::Survival as i32,
+            ..Default::default()
+        })
+        .expect("spawn bot");
+    assert_eq!(spawned.bot_id, 9);
+    assert_eq!(spawned.name, "litmus_bot1");
+
+    let tick = client
+        .control_tick(v1::TickMode::Step, 5)
+        .expect("control tick");
+    assert!(tick.frozen);
+    assert_eq!(tick.remaining_steps, 5);
+    assert_eq!(tick.current_tick, 42);
+
+    let despawned = client
+        .despawn_bot(9, "test complete")
+        .expect("despawn bot");
+    assert_eq!(despawned.bot_id, 9);
+    assert!(despawned.removed);
+
+    let err = client.despawn_bot(999, "missing").unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::ServerError { code: 404, ref message } if message == "unknown bot"
+    ));
+
+    // Drains buffered BotEventBatch first, then BlockDeltaBatch, EntitySnapshot, ServerShutdown
+    match client.next_push().expect("event push") {
+        ServerPush::BotEventBatch(batch) => {
+            assert_eq!(batch.bot_id, 9);
+            assert_eq!(batch.events.len(), 1);
+            assert_eq!(batch.events[0].source, "zombie");
+        }
+        other => panic!("expected BotEventBatch, got {other:?}"),
+    }
+
+    match client.next_push().expect("delta push") {
+        ServerPush::BlockDeltaBatch(batch) => {
+            assert_eq!(batch.deltas.len(), 1);
+            assert_eq!(batch.deltas[0].x, 1);
+        }
+        other => panic!("expected BlockDeltaBatch, got {other:?}"),
+    }
+
+    match client.next_push().expect("entity push") {
+        ServerPush::EntitySnapshot(batch) => {
+            assert_eq!(batch.removed_entity_ids, vec![77]);
+        }
+        other => panic!("expected EntitySnapshot, got {other:?}"),
+    }
+
+    match client.next_push().expect("shutdown push") {
+        ServerPush::ServerShutdown(s) => assert_eq!(s.reason, "maintenance"),
+        other => panic!("expected ServerShutdown, got {other:?}"),
+    }
+
+    // Non-push frame returns UnexpectedPush
+    let non_push = Frame::response(MessageType::BotList, 1, vec![]);
+    assert!(matches!(
+        ServerPush::decode_frame(&non_push),
+        Err(ClientError::UnexpectedPush(MessageType::BotList))
+    ));
 
     server.join().expect("server thread joined");
     let _ = std::fs::remove_file(&sock_path);
