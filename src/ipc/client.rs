@@ -239,6 +239,15 @@ impl LitmusClient {
         Ok(())
     }
 
+    /// Sends any action convertible into [`v1::BotActionFrame`] (e.g., `control::BotActionBuilder`).
+    pub fn send_action(
+        &mut self,
+        action: impl Into<v1::BotActionFrame>,
+    ) -> Result<(), ClientError> {
+        let frame = action.into();
+        self.send_action_frame(&frame)
+    }
+
     /// Configures a read timeout on the underlying UDS socket (useful for responsive interactive loops).
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.get_ref().set_read_timeout(timeout)
