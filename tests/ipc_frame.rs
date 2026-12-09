@@ -529,6 +529,26 @@ fn uds_client_supports_spawn_despawn_tick_control_errors_and_typed_pushes() {
         Err(ClientError::UnexpectedPush(MessageType::BotList))
     ));
 
+    // Boxed BotTickState push decodes cleanly
+    let tick_frame = Frame::request(
+        MessageType::BotTickState,
+        55,
+        v1::BotTickState {
+            server_tick: 55,
+            bot_id: 9,
+            health: 18.5,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    match ServerPush::decode_frame(&tick_frame).expect("decode tick push") {
+        ServerPush::BotTickState(state) => {
+            assert_eq!(state.bot_id, 9);
+            assert_eq!(state.health, 18.5);
+        }
+        other => panic!("expected BotTickState, got {other:?}"),
+    }
+
     server.join().expect("server thread joined");
     let _ = std::fs::remove_file(&sock_path);
 }

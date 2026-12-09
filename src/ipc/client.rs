@@ -41,7 +41,7 @@ pub enum ClientError {
 /// Decoded server-pushed frame received via [`LitmusClient::next_push`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerPush {
-    BotTickState(v1::BotTickState),
+    BotTickState(Box<v1::BotTickState>),
     PaletteSync(v1::PaletteSync),
     ChunkSectionData(v1::ChunkSectionData),
     BlockDeltaBatch(v1::BlockDeltaBatch),
@@ -56,7 +56,9 @@ impl ServerPush {
     pub fn decode_frame(frame: &Frame) -> Result<Self, ClientError> {
         let payload = frame.payload.as_slice();
         match frame.msg_type {
-            MessageType::BotTickState => Ok(Self::BotTickState(v1::BotTickState::decode(payload)?)),
+            MessageType::BotTickState => Ok(Self::BotTickState(Box::new(
+                v1::BotTickState::decode(payload)?,
+            ))),
             MessageType::PaletteSync => Ok(Self::PaletteSync(v1::PaletteSync::decode(payload)?)),
             MessageType::ChunkSectionData => {
                 Ok(Self::ChunkSectionData(v1::ChunkSectionData::decode(payload)?))
