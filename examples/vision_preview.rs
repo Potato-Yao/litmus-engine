@@ -30,10 +30,10 @@ use crossterm::terminal::{
     supports_keyboard_enhancement,
 };
 use memmap2::MmapMut;
-use prost::Message;
 
+use litmus_engine::control::{BotActionBuilder, HeldAction, MovementInput};
 use litmus_engine::ipc::proto::v1;
-use litmus_engine::ipc::{ClientError, FrameError, LitmusClient, MessageType, bot_eye_height};
+use litmus_engine::ipc::{ClientError, FrameError, LitmusClient, ServerPush, bot_eye_height};
 use litmus_engine::vision::{
     BlockFace, CameraBasis, EntityCategory, EntityMirror, EntityVisionParams, HEADER_SIZE, HitGrid,
     LIGHT_PLANE_BYTES, LocalChunkGrid, MASK_PLANE_BYTES, META_STRIDE, RayHit, RetinaTable,
@@ -50,6 +50,8 @@ struct CliArgs {
     socket_path: Option<PathBuf>,
     token: Option<String>,
     bot: Option<String>,
+    spawn_name: Option<String>,
+    despawn_on_exit: bool,
     radius: u32,
     entity_radius: f32,
     once: bool,
@@ -71,6 +73,8 @@ impl Default for CliArgs {
             socket_path: None,
             token: None,
             bot: None,
+            spawn_name: None,
+            despawn_on_exit: false,
             radius: 4,
             entity_radius: 64.0,
             once: false,
@@ -111,6 +115,11 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or("--bot requires a bot name or numeric id")?;
                 cfg.bot = Some(b);
             }
+            "--spawn" => {
+                let name = args.next().ok_or("--spawn requires a bot name")?;
+                cfg.spawn_name = Some(name);
+            }
+            "--despawn-on-exit" => cfg.despawn_on_exit = true,
             "--radius" => {
                 let v = args.next().ok_or("--radius requires an integer")?;
                 cfg.radius = v.parse().map_err(|_| format!("invalid --radius: {v}"))?;
@@ -197,13 +206,21 @@ fn print_usage() {
            R                 Toggle sprint\n\
            Arrows / I J K L  Look up / left / down / right\n\
            F / E             Attack / Use once (live bot)\n\
+           Z / U             Toggle continuous attack / use (live bot)\n\
            1-9               Select hotbar slot (live bot)\n\
+           X                 Swap main-hand and off-hand (live bot)\n\
+           G / Shift+G       Drop 1 item / full stack (live bot)\n\
+           M / N             Mount / Dismount (live bot)\n\
+           V                 Respawn if dead (live bot)\n\
+           P / ]             Toggle tick freeze / Step 1 tick (live bot)\n\
            Q / Esc / Ctrl-C  Stop bot and quit\n\
          \n\
          Live bot simulator (UDS + SHM):\n\
            --socket <path>        Connect to litmus-server Unix domain socket\n\
            --token <token>        Auth token (defaults to LITMUS_AUTH_TOKEN env var)\n\
            --bot <name|id>        Bot name (case-insensitive) or numeric bot_id\n\
+           --spawn <name>         Spawn a new bot via BOT_SPAWN at --pos/--yaw/--pitch\n\
+           --despawn-on-exit      Despawn the bot via BOT_DESPAWN on exit\n\
            --radius <chunks>      Observation chunk radius (default: 4)\n\
            --entity-radius <f32>  Observation entity radius in blocks (default: 64.0)\n\
            --once                 Render one frame and exit (non-interactive)\n\
@@ -305,7 +322,18 @@ struct SimInput {
     pending_dpitch: f32,
     pending_attack: bool,
     pending_use: bool,
+    continuous_attack: bool,
+    continuous_attack_dirty: bool,
+    continuous_use: bool,
+    continuous_use_dirty: bool,
     pending_slot: Option<u32>,
+    pending_swap_hands: bool,
+    pending_drop: Option<bool>,
+    pending_mount: bool,
+    pending_dismount: bool,
+    pending_respawn: bool,
+    pending_toggle_freeze: bool,
+    pending_step_tick: bool,
 }
 
 impl SimInput {
@@ -410,6 +438,38 @@ impl SimInput {
             KeyCode::Char('e' | 'E') if !is_release => {
                 self.pending_use = true;
             }
+            KeyCode::Char('z' | 'Z') if !is_release && key.kind == KeyEventKind::Press => {
+                self.continuous_attack = !self.continuous_attack;
+                self.continuous_attack_dirty = true;
+            }
+            KeyCode::Char('u' | 'U') if !is_release && key.kind == KeyEventKind::Press => {
+                self.continuous_use = !self.continuous_use;
+                self.continuous_use_dirty = true;
+            }
+            KeyCode::Char('x' | 'X') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_swap_hands = true;
+            }
+            KeyCode::Char('g') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_drop = Some(key.modifiers.contains(KeyModifiers::SHIFT));
+            }
+            KeyCode::Char('G') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_drop = Some(true);
+            }
+            KeyCode::Char('m' | 'M') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_mount = true;
+            }
+            KeyCode::Char('n' | 'N') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_dismount = true;
+            }
+            KeyCode::Char('v' | 'V') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_respawn = true;
+            }
+            KeyCode::Char('p' | 'P') if !is_release && key.kind == KeyEventKind::Press => {
+                self.pending_toggle_freeze = true;
+            }
+            KeyCode::Char(']') if !is_release => {
+                self.pending_step_tick = true;
+            }
             KeyCode::Char(c @ '1'..='9') if !is_release => {
                 self.pending_slot = Some((c as u32) - ('1' as u32));
             }
@@ -456,6 +516,12 @@ impl SimInput {
         }
         if sprint {
             tags.push("SPRINT");
+        }
+        if self.continuous_attack {
+            tags.push("ATK*");
+        }
+        if self.continuous_use {
+            tags.push("USE*");
         }
         if tags.is_empty() {
             "IDLE".to_string()
@@ -749,19 +815,29 @@ fn is_timeout_err(err: &ClientError) -> bool {
 }
 
 fn send_stop_all(client: &mut LitmusClient, bot_id: u32) {
-    let _ = client.send_action_frame(&v1::BotActionFrame {
-        bot_id,
-        has_movement: true,
-        forward: 0.0,
-        strafe: 0.0,
-        sneak: false,
-        sprint: false,
-        jump: false,
-        discrete_actions: vec![v1::DiscreteAction {
-            action: Some(v1::discrete_action::Action::StopAll(v1::StopAllActions {})),
-        }],
-        ..Default::default()
-    });
+    let _ = client.send_action(
+        BotActionBuilder::new(bot_id)
+            .stop_movement()
+            .attack(HeldAction::Stop)
+            .use_item(HeldAction::Stop)
+            .stop_all(),
+    );
+}
+
+fn format_bot_event(ev: &v1::BotEvent) -> String {
+    match v1::BotEventType::try_from(ev.r#type) {
+        Ok(v1::BotEventType::BotEventDamageTaken) => format!("dmg({:.1} {})", ev.amount, ev.source),
+        Ok(v1::BotEventType::BotEventDeath) => "DEATH".to_string(),
+        Ok(v1::BotEventType::BotEventRespawn) => "RESPAWN".to_string(),
+        Ok(v1::BotEventType::BotEventChatReceived) => format!("chat({})", ev.message),
+        Ok(v1::BotEventType::BotEventItemPickup) => format!("pickup({})", ev.source),
+        Ok(v1::BotEventType::BotEventContainerOpened) => format!("open(#{})", ev.container_id),
+        Ok(v1::BotEventType::BotEventContainerClosed) => format!("close(#{})", ev.container_id),
+        Ok(v1::BotEventType::BotEventActionResult) => {
+            format!("act({}:{})", ev.source, if ev.success { "ok" } else { "err" })
+        }
+        Err(_) => format!("ev({})", ev.r#type),
+    }
 }
 
 fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -786,8 +862,32 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
         dim_ids.insert(dim.clone(), idx as u32);
     }
 
-    let bots = client.list_bots()?;
-    let target = resolve_target_bot(&bots, cfg.bot.as_deref())?;
+    let target = if let Some(spawn_name) = &cfg.spawn_name {
+        let spawned = client.spawn_bot(v1::BotSpawnRequest {
+            name: spawn_name.clone(),
+            dimension: "minecraft:overworld".to_string(),
+            x: cfg.pos[0] as f64,
+            y: cfg.pos[1] as f64,
+            z: cfg.pos[2] as f64,
+            yaw: cfg.yaw,
+            pitch: cfg.pitch,
+            gamemode: v1::GameMode::Survival as i32,
+            flying: false,
+        })?;
+        v1::BotSummary {
+            bot_id: spawned.bot_id,
+            name: spawned.name,
+            uuid: spawned.uuid,
+            dimension: spawned.dimension,
+            x: spawned.x,
+            y: spawned.y,
+            z: spawned.z,
+            alive: true,
+        }
+    } else {
+        let bots = client.list_bots()?;
+        resolve_target_bot(&bots, cfg.bot.as_deref())?
+    };
     let resp = client.set_observation_profile(v1::ObservationProfile {
         bot_id: target.bot_id,
         tick_stride: 1,
@@ -835,6 +935,8 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
 
     let mut last_sent_axes = (0.0f32, 0.0f32, false, false, false);
     let mut last_action_send = Instant::now();
+    let mut tick_frozen = false;
+    let mut last_event_note = String::new();
     let stdout = io::stdout();
 
     loop {
@@ -842,83 +944,132 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
             input.poll_events()?;
             if input.quit {
                 send_stop_all(&mut client, target.bot_id);
+                if cfg.despawn_on_exit {
+                    let _ = client.despawn_bot(target.bot_id, "vision_preview exit");
+                }
                 break;
+            }
+
+            if std::mem::take(&mut input.pending_toggle_freeze) {
+                let next_mode = if tick_frozen {
+                    v1::TickMode::Realtime
+                } else {
+                    v1::TickMode::Frozen
+                };
+                if let Ok(resp) = client.control_tick(next_mode, 0) {
+                    tick_frozen = resp.frozen;
+                }
+            }
+            if std::mem::take(&mut input.pending_step_tick)
+                && let Ok(resp) = client.control_tick(v1::TickMode::Step, 1)
+            {
+                tick_frozen = resp.frozen;
             }
 
             let axes = input.snapshot_axes();
             let (dyaw, dpitch) = input.take_look_delta();
-            let attack = std::mem::take(&mut input.pending_attack);
-            let use_item = std::mem::take(&mut input.pending_use);
+            let attack_once = std::mem::take(&mut input.pending_attack);
+            let use_once = std::mem::take(&mut input.pending_use);
+            let attack_dirty = std::mem::take(&mut input.continuous_attack_dirty);
+            let use_dirty = std::mem::take(&mut input.continuous_use_dirty);
             let slot = input.pending_slot.take();
+            let swap_hands = std::mem::take(&mut input.pending_swap_hands);
+            let drop_item = input.pending_drop.take();
+            let mount = std::mem::take(&mut input.pending_mount);
+            let dismount = std::mem::take(&mut input.pending_dismount);
+            let respawn = std::mem::take(&mut input.pending_respawn);
 
             let axes_changed = axes != last_sent_axes;
-            let has_look = dyaw != 0.0 || dpitch != 0.0;
-            let has_discrete = slot.is_some();
             let heartbeat = axes != (0.0, 0.0, false, false, false)
                 && last_action_send.elapsed() >= Duration::from_millis(45);
 
-            if axes_changed || has_look || attack || use_item || has_discrete || heartbeat {
-                let mut discrete_actions = Vec::new();
-                if let Some(s) = slot {
-                    discrete_actions.push(v1::DiscreteAction {
-                        action: Some(v1::discrete_action::Action::SelectHotbarSlot(
-                            v1::SelectHotbarSlot { slot: s },
-                        )),
-                    });
-                }
-                client.send_action_frame(&v1::BotActionFrame {
-                    bot_id: target.bot_id,
-                    has_movement: axes_changed || heartbeat,
+            let mut builder = BotActionBuilder::new(target.bot_id);
+            if axes_changed || heartbeat {
+                builder = builder.movement(MovementInput {
                     forward: axes.0,
                     strafe: axes.1,
                     jump: axes.2,
                     sneak: axes.3,
                     sprint: axes.4,
-                    has_look,
-                    yaw: dyaw,
-                    pitch: dpitch,
-                    look_relative: true,
-                    attack_mode: if attack {
-                        v1::HeldActionMode::HeldActionOnce as i32
-                    } else {
-                        v1::HeldActionMode::HeldActionUnchanged as i32
-                    },
-                    use_mode: if use_item {
-                        v1::HeldActionMode::HeldActionOnce as i32
-                    } else {
-                        v1::HeldActionMode::HeldActionUnchanged as i32
-                    },
-                    discrete_actions,
-                    ..Default::default()
-                })?;
+                });
+            }
+            if dyaw != 0.0 || dpitch != 0.0 {
+                builder = builder.turn(dyaw, dpitch);
+            }
+            if attack_dirty {
+                builder = builder.attack(if input.continuous_attack {
+                    HeldAction::Continuous
+                } else {
+                    HeldAction::Stop
+                });
+            } else if attack_once {
+                builder = builder.attack(HeldAction::Once);
+            }
+            if use_dirty {
+                builder = builder.use_item(if input.continuous_use {
+                    HeldAction::Continuous
+                } else {
+                    HeldAction::Stop
+                });
+            } else if use_once {
+                builder = builder.use_item(HeldAction::Once);
+            }
+            if let Some(s) = slot {
+                builder = builder.select_hotbar_slot(s);
+            }
+            if swap_hands {
+                builder = builder.swap_hands();
+            }
+            if let Some(all_stack) = drop_item {
+                builder = builder.drop_item(all_stack);
+            }
+            if mount {
+                builder = builder.mount(false);
+            }
+            if dismount {
+                builder = builder.dismount();
+            }
+            if respawn {
+                builder = builder.respawn();
+            }
+
+            if !builder.is_empty() {
+                client.send_action(builder)?;
                 last_sent_axes = axes;
                 last_action_send = Instant::now();
             }
         }
 
-        let frame = match client.next_frame() {
-            Ok(f) => f,
+        let push = match client.next_push() {
+            Ok(p) => p,
             Err(err) if is_timeout_err(&err) => continue,
             Err(err) => {
                 if interactive {
                     send_stop_all(&mut client, target.bot_id);
+                    if cfg.despawn_on_exit {
+                        let _ = client.despawn_bot(target.bot_id, "vision_preview error");
+                    }
                 }
                 return Err(err.into());
             }
         };
 
-        match frame.msg_type {
-            MessageType::ShmSectionBatch => {
-                let batch = v1::ShmSectionBatch::decode(frame.payload.as_slice())?;
+        match push {
+            ServerPush::ShmSectionBatch(batch) => {
                 let refs: Vec<ShmSectionRef> = batch.sections.iter().map(Into::into).collect();
                 mirror.ingest_shm_batch(&arena, &refs);
             }
-            MessageType::EntitySnapshot => {
-                let batch = v1::EntitySnapshotBatch::decode(frame.payload.as_slice())?;
+            ServerPush::EntitySnapshot(batch) => {
                 entity_mirror.ingest_batch(&batch);
             }
-            MessageType::BotTickState => {
-                let state = v1::BotTickState::decode(frame.payload.as_slice())?;
+            ServerPush::BotEventBatch(batch) => {
+                if batch.bot_id == target.bot_id
+                    && let Some(ev) = batch.events.last()
+                {
+                    last_event_note = format_bot_event(ev);
+                }
+            }
+            ServerPush::BotTickState(state) => {
                 if state.bot_id != target.bot_id {
                     continue;
                 }
@@ -982,9 +1133,15 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                     elapsed_us
                 )?;
                 if interactive {
+                    let freeze_tag = if tick_frozen { " | FROZEN" } else { "" };
+                    let event_tag = if last_event_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | ev={last_event_note}")
+                    };
                     write!(
                         out,
-                        "[WASD] Move  [Space] Jump  [Shift/C] Sneak  [R] Sprint  [Arrows/IJKL] Look  [F/E] Atk/Use  [1-9] Slot  [Q] Quit | [{}]\x1b[K{eol}",
+                        "[WASD] Move [Space] Jump [Shift/C] Sneak [R] Sprint [IJKL] Look [F/E] Atk/Use [Z/U] Hold [1-9] Slot [X] Swap [G] Drop [M/N] Ride [V] Respawn [P/]] Tick [Q] Quit | [{}]{freeze_tag}{event_tag}\x1b[K{eol}",
                         input.status_badge()
                     )?;
                 }
@@ -1015,14 +1172,19 @@ fn run_live_bot_view(cfg: &CliArgs, socket_path: &Path) -> Result<(), Box<dyn st
                 }
 
                 if cfg.once {
+                    if cfg.despawn_on_exit {
+                        let _ = client.despawn_bot(target.bot_id, "vision_preview once");
+                    }
                     break;
                 }
             }
-            MessageType::ServerShutdown => {
+            ServerPush::ServerShutdown(s) => {
                 drop(term_guard);
-                let msg = v1::ServerShutdown::decode(frame.payload.as_slice())
-                    .map(|s| s.reason)
-                    .unwrap_or_else(|_| "server shutdown".to_string());
+                let msg = if s.reason.is_empty() {
+                    "server shutdown"
+                } else {
+                    s.reason.as_str()
+                };
                 eprintln!("litmus-server shut down: {msg}");
                 break;
             }
