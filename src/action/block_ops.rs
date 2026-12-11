@@ -37,10 +37,13 @@ impl SneakToEdge {
     }
 
     fn edge_target(&self) -> [f64; 3] {
+        // Player hitbox half-width is 0.30, so Minecraft's sneak edge-clamp lets
+        // the bot overhang ~0.22 past the block boundary (`0.5 + 0.72 = 1.22`),
+        // exposing the side face of the standing block to the eye ray.
         [
-            self.stand.x as f64 + 0.5 + 0.44 * self.dir_x as f64,
+            self.stand.x as f64 + 0.5 + 0.72 * self.dir_x as f64,
             self.stand.y as f64,
-            self.stand.z as f64 + 0.5 + 0.44 * self.dir_z as f64,
+            self.stand.z as f64 + 0.5 + 0.72 * self.dir_z as f64,
         ]
     }
 }

@@ -342,10 +342,13 @@ impl NavPlanner {
                 }),
                 EdgeKind::Climb => steps.push(PathStep::ClimbTo { target: to }),
                 EdgeKind::Swim => steps.push(PathStep::SwimTo { target: to }),
-                EdgeKind::Door => steps.push(PathStep::OpenDoor {
-                    door: to,
-                    through: to,
-                }),
+                EdgeKind::Door => {
+                    steps.push(PathStep::OpenDoor {
+                        door: to,
+                        through: to,
+                    });
+                    steps.push(PathStep::MoveTo { target: to });
+                }
                 EdgeKind::EdgeBridge => steps.push(PathStep::EdgeBridge {
                     stand: from,
                     place_at: to.offset(0, -1, 0),
