@@ -2,6 +2,8 @@ pub mod camera;
 pub mod chunk;
 pub mod dda;
 pub mod entity;
+pub mod fog;
+pub mod palette;
 pub mod shm;
 pub mod world;
 
@@ -22,6 +24,8 @@ pub use entity::{
     DEFAULT_ENTITY_HEIGHT, DEFAULT_ENTITY_WIDTH, EntityCategory, EntityMirror, EntityVisionParams,
     LosStrategy, NEAR_PLANE_EPS, TrackedEntity, VisibleEntity, scan_entities, strip_mc_namespace,
 };
+pub use fog::{FOG_RING_SECTIONS, FOG_SLOT_COUNT, FogOfWar, FogRayVisitor, FogSection};
+pub use palette::{NavCell, NavPalette, classify_block, classify_from_flags};
 pub use shm::{
     FLAG_EMPTY, FLAG_HAS_LIGHT, FLAG_UNMAPPED, HEADER_SIZE, META_STRIDE, SHM_MAGIC, SHM_VERSION,
     SLOT_STRIDE, SectionMapping, ShmArena, ShmArenaDescriptor, ShmError, ShmSectionRef,
